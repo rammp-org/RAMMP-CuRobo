@@ -17,11 +17,12 @@ that heading to the new version and bumps the five places the number lives.
 - Optional `seed_traj` (`trajectory_msgs/JointTrajectory`, trailing field on
   `PlanToJoints` and `PlanToPose`; `seed_traj=` keyword on
   `CuRoboPlanner.plan_to_joints` and `plan_to_pose`) to warm-start all
-  parallel trajopt seed slots with a caller-supplied joint-space path, verify
-  homotopy equivalence in the collision world (refusing as `HOMOTOPY_VIOLATED`
-  if an obstacle sits between seed and plan), and report `seed_deviation_rad`
-  / `seed_fallback` on `PlanResult` and in the ROS result message. Empty
-  defaults to today's behaviour.
+  parallel trajopt seed slots with a caller-supplied joint-space path, run a
+  conservative straight-line homotopy check in the collision world (refusing as
+  `HOMOTOPY_VIOLATED` if the straight-line blend crosses an obstacle or the
+  feasibility check fails), and report `seed_deviation_rad` / `seed_fallback`
+  on `PlanResult` and in the ROS result message. Empty defaults to today's
+  behaviour.
 
 ## [2.1.0] — 2026-12-05
 

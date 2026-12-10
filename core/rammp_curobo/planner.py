@@ -548,6 +548,8 @@ class CuRoboPlanner:
                     "seeded plan_single failed (%s) — falling back to default seeds",
                     result.status,
                 )
+                if self.reseed_each_plan:
+                    self._motion_gen.reset(reset_seed=True)
                 with self._ik_toward(preferred, preferred_exact):
                     result = self._motion_gen.plan_single(
                         start_state, goal, self._plan_config(constraint, via)
@@ -787,15 +789,14 @@ class CuRoboPlanner:
         wraps = (hi - lo) >= 2 * math.pi
 
         # Unwrap continuously starting from `start` so crossing +/-pi never
-        # introduces a 2*pi jump, then pull inside planning limits.
+        # introduces a 2*pi jump, then clip inside planning limits without
+        # inserting any mid-path 2*pi wrap.
         unwrapped = raw.copy()
         prev = np.asarray(start, dtype=float)
         for k in range(len(unwrapped)):
             q = unwrapped[k]
             turns = np.round((prev - q) / (2 * math.pi))
             q = np.where(wraps, q + 2 * math.pi * turns, q)
-            q = np.where(wraps & (q > hi), q - 2 * math.pi, q)
-            q = np.where(wraps & (q < lo), q + 2 * math.pi, q)
             unwrapped[k] = np.clip(q, lo, hi)
             prev = unwrapped[k]
 
@@ -833,17 +834,22 @@ class CuRoboPlanner:
         return float(np.abs(diff).max())
 
     def _verify_seed_homotopy(self, positions, seed_ctrl, n_arc=20, n_blend=11):
-        """None if `positions` is homotopic to `seed_ctrl` in the current
-        collision world, else a human-readable refusal reason.
+        """Conservative straight-line homotopy check: None if `positions` passes
+        the check against `seed_ctrl` in the current collision world, else a
+        human-readable refusal reason.
 
         Samples the straight-line homotopy sheet H(u, lam) = (1-lam)*seed(u) +
         lam*plan(u) across normalized joint-space arc length u in [0, 1] and
-        lam in [0, 1] in one batched `_feasible` check. Any obstacle-crossing
-        transition (`feasible -> infeasible -> feasible` along lam at a slice
-        u, or an infeasible interior point when both seed(u) and plan(u) are
-        feasible) proves the plan jumped across an obstacle into a different
-        homotopy class and is refused. A grazing seed pushed outward on the
-        same side (`infeasible -> ... -> feasible` monotonically) is allowed.
+        lam in [0, 1] in one batched `_feasible` check. A clear sheet shows the
+        plan is homotopic to the seed (on the sampled grid). This check is
+        conservative: a blocked straight-line sheet does not prove a homotopy
+        class switch (a valid curved deformation around a non-convex obstacle
+        can still be refused).
+
+        A grazing seed pushed outward monotonically on the same side
+        (`infeasible -> ... -> feasible`) is allowed. If the planned endpoint
+        at `lam=1` is reported infeasible (including when `check_constraints`
+        raises and `_feasible` returns all-False), the check fails closed.
         """
         pos = np.asarray(positions, dtype=float)
         seed = np.asarray(seed_ctrl, dtype=float)
@@ -876,15 +882,21 @@ class CuRoboPlanner:
         feas = self._feasible(sheet.reshape(-1, pos.shape[1])).reshape(k_pts, len(lams))
         for idx in range(k_pts):
             row = feas[idx]
+            if not row[-1]:
+                return (
+                    "cannot verify homotopy with seed_traj: planned state at "
+                    "%.0f%% along the path failed the feasibility check "
+                    "(conservative straight-line check)" % (100.0 * u_grid[idx],)
+                )
             # Find first feasible state along lam: once feasible, any later
-            # infeasible state before the feasible plan at lam=1 means an
-            # obstacle sits strictly between seed(u) and plan(u).
-            first_ok = int(np.argmax(row)) if row.any() else len(row)
+            # infeasible state before the feasible plan at lam=1 blocks the
+            # straight-line deformation between seed(u) and plan(u).
+            first_ok = int(np.argmax(row))
             if first_ok < len(row) - 1 and not row[first_ok:].all():
                 return (
-                    "the plan switched homotopy class from seed_traj "
-                    "(obstacle crossed between seed and plan at %.0f%% along the path)"
-                    % (100.0 * u_grid[idx],)
+                    "cannot verify homotopy with seed_traj: straight-line blend "
+                    "crossed an obstacle at %.0f%% along the path (conservative "
+                    "check)" % (100.0 * u_grid[idx],)
                 )
         return None
 
@@ -1147,6 +1159,8 @@ class CuRoboPlanner:
                         "seeded plan_single_js failed (%s) — falling back to default seeds",
                         result.status,
                     )
+                    if self.reseed_each_plan:
+                        self._motion_gen.reset(reset_seed=True)
                     result = self._motion_gen.plan_single_js(
                         self._start_state(start), goal, self._plan_config()
                     )

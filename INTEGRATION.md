@@ -123,6 +123,20 @@ take the winding nearest the start, so `+179 deg` and `-181 deg` are the
 same request. A vector of the wrong length or with a non-finite value fails
 the goal.
 
+Both `/rammp_curobo/plan_to_joints` and `/rammp_curobo/plan_to_pose` also take
+an optional trailing `seed_traj` (`trajectory_msgs/JointTrajectory`, positions
+only, rad; empty = cuRobo's default seeds) to warm-start every parallel trajopt
+seed slot along a nominal path. A non-empty `seed_traj` needs at least two
+finite configurations matching the planner's joints (reordered if `joint_names`
+is given); malformed input fails before planning with `BAD_SEED`. If the seeded
+solve fails, the planner falls back once to cuRobo's default seeds. Any
+successful seeded plan is checked against `seed_traj` with a conservative
+straight-line homotopy sheet in the collision world; if the straight-line blend
+hits an obstacle (or the feasibility check itself fails), the plan is refused
+with `HOMOTOPY_VIOLATED`. On success, `message` appends
+`max X.X deg from seed_traj` (plus `(default-seed fallback)` if the fallback
+ran).
+
 `PlanToPose.action` has the full contract. `/rammp_curobo/set_world` swaps the
 collision world's scene. Publishing `std_msgs/Empty` on `/reset` puts it back
 to the world loaded at boot: the start-up scene and its layers, with the config

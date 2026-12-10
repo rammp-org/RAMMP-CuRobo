@@ -1373,6 +1373,15 @@ def test_prepare_seed_traj_unwraps_continuously_clamps_and_reorders(cpu_planner)
     assert seed[0, 2] == pytest.approx(-3.10 + 2 * math.pi, abs=1e-6)
     assert seed[1, 2] == pytest.approx(-3.00 + 2 * math.pi, abs=1e-6)
 
+    # Crossing past a continuous joint's planning limit clips without a 2*pi jump
+    near_hi = list(start)
+    near_hi[2] = 6.0  # near +2*pi planning limit (~6.18)
+    past_hi = list(start)
+    past_hi[2] = 6.5  # past +2*pi planning limit
+    _, seed_clip, err_c = p._prepare_seed_traj([near_hi, past_hi], near_hi)
+    assert err_c is None
+    assert abs(seed_clip[1, 2] - seed_clip[0, 2]) < 0.5  # clipped, no -2*pi wrap
+
     # Reordered Trajectory input maps cleanly into cuRobo cspace order
     from rammp_curobo.types import Trajectory
 
@@ -1523,13 +1532,19 @@ def test_seeded_js_falls_back_to_default_seeds_on_trajopt_fail(
             get_interpolated_plan=lambda: plan,
         )
 
+    resets = []
+
     class _MG:
         def _solve_trajopt_from_solve_state(self, *a, **kw):
             return None
 
+        def reset(self, reset_seed=False):
+            resets.append(reset_seed)
+
     mg = _MG()
     mg.plan_single_js = fake_plan_js
     p._motion_gen = mg
+    p.reseed_each_plan = True
     monkeypatch.setattr(p, "_curobo_state", lambda q: q)
     monkeypatch.setattr(p, "_start_state", lambda q: q)
     monkeypatch.setattr(p, "_plan_config", lambda: None)
@@ -1540,6 +1555,7 @@ def test_seeded_js_falls_back_to_default_seeds_on_trajopt_fail(
     res = p.plan_to_joints(goal, start, method="js", seed_traj=[start, mid, goal])
     assert res.success, res.error
     assert calls == [True, False]  # first seeded, then unseeded fallback
+    assert resets == [True, True]  # reseeded before seeded attempt AND before fallback
     assert res.seed_fallback is True
     assert res.seed_deviation_rad == pytest.approx(0.2, abs=0.02)
 
@@ -1576,7 +1592,12 @@ def test_verify_seed_homotopy_allows_same_side_and_refuses_obstacle_crossing(
 
     monkeypatch.setattr(p, "_feasible", obstacle_between)
     why = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
-    assert why is not None and "homotopy class" in why
+    assert why is not None and "conservative" in why and "straight-line" in why
+
+    # 4. All-False row (e.g. check_constraints raised) -> fails closed, never open.
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.zeros(len(qs), dtype=bool))
+    why_fail_closed = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
+    assert why_fail_closed is not None and "feasibility check" in why_fail_closed
 
 
 def test_plan_to_joints_refuses_homotopy_violation(cpu_planner, monkeypatch):
@@ -1627,4 +1648,4 @@ def test_plan_to_joints_refuses_homotopy_violation(cpu_planner, monkeypatch):
         goal, start, method="auto", seed_traj=[start, seed_mid, goal]
     )
     assert not res.success and res.status == "HOMOTOPY_VIOLATED"
-    assert "homotopy class" in res.error
+    assert "conservative" in res.error

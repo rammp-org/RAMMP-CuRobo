@@ -858,7 +858,7 @@ def test_seed_traj_preserves_homotopy_around_obstacle(planner):
         bad = planner._verify_seed_homotopy(
             res_a.joint_traj.positions, np.asarray(seed_b)
         )
-        assert bad is not None and "homotopy class" in bad
+        assert bad is not None and "conservative" in bad
     finally:
         planner.update_world("example:world_sim_kitchen.yaml")
 

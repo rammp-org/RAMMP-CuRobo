@@ -41,8 +41,9 @@ uint8 hold 0
 # continuously from `start_joints`, clamped to planning limits, arc-length
 # resampled to cuRobo's action horizon, and placed into ALL trajopt seed slots
 # first (falling back to default seeds if the seeded solve fails). The returned
-# trajectory is verified to be homotopic to `seed_traj` in the collision world
-# (refused as HOMOTOPY_VIOLATED if an obstacle sits between seed and plan), and
+# trajectory is checked against `seed_traj` with a conservative straight-line
+# homotopy check in the collision world (refused as HOMOTOPY_VIOLATED if the
+# straight-line blend crosses an obstacle or the feasibility check fails), and
 # the result message reports max joint deviation from `seed_traj`. A malformed
 # non-empty seed fails the goal before planning.
 trajectory_msgs/JointTrajectory seed_traj
