@@ -84,6 +84,48 @@ def trajectory_from_msg(msg, joint_names, frame_id=""):
     )
 
 
+def seed_traj_from_msg(msg, joint_names):
+    """Optional trajectory_msgs/JointTrajectory -> (positions list in
+    `joint_names` order or None, error or None).
+
+    Empty (`msg.points` empty) means no seed trajectory (older clients omit the
+    trailing field). Non-empty requires >= 2 points, finite positions matching
+    `joint_names` (reordered when `msg.joint_names` is given and is a
+    permutation of `joint_names`; velocities, accelerations and timestamps are
+    ignored).
+    """
+    if msg is None or not len(msg.points):
+        return None, None
+    n = len(joint_names)
+    if len(msg.points) < 2:
+        return (
+            None,
+            "seed_traj has %d point(s), expected 0 or at least 2" % len(msg.points),
+        )
+    if len(msg.joint_names):
+        if sorted(msg.joint_names) != sorted(joint_names):
+            return None, "seed_traj joints [%s], expected [%s]" % (
+                ", ".join(msg.joint_names),
+                ", ".join(joint_names),
+            )
+        order = [list(msg.joint_names).index(j) for j in joint_names]
+    else:
+        order = list(range(n))
+    rows = []
+    for k, pt in enumerate(msg.points):
+        if len(pt.positions) != n:
+            return (
+                None,
+                "seed_traj point %d has %d positions, expected %d (%s)"
+                % (k, len(pt.positions), n, ", ".join(joint_names)),
+            )
+        vals = [float(pt.positions[i]) for i in order]
+        if not all(math.isfinite(v) for v in vals):
+            return None, "seed_traj point %d contains a non-finite value" % k
+        rows.append(vals)
+    return rows, None
+
+
 def obstacles_from_msg(boxes):
     """Shared CollisionBox[] -> obstacle dicts for both services (rpy_deg from the
     quaternion, which must be a unit one)."""

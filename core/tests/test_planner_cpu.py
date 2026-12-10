@@ -733,8 +733,8 @@ def test_blend_legs_does_not_cut_a_corner_that_collides(blend_planner):
     # the corner, which the planned legs never enter
     legs = _legs(blend_planner, *CORNER)
     free = blend_planner.blend_legs(legs, [0.05], [1.0, 1.0])
-    blend_planner.feasible = lambda qs: ~(
-        (np.asarray(qs)[:, 0] < 0.4 - 1e-9) & (np.asarray(qs)[:, 1] > 1e-9)
+    blend_planner.feasible = lambda qs: (
+        ~((np.asarray(qs)[:, 0] < 0.4 - 1e-9) & (np.asarray(qs)[:, 1] > 1e-9))
     )
     res = blend_planner.blend_legs(legs, [0.05])
     assert res.success, res.error
@@ -1336,3 +1336,439 @@ def test_held_goal_mismatch_is_the_end_to_the_chosen_goal(held, monkeypatch):
     assert res.success, res.error
     assert res.goal_mismatch_rad == pytest.approx(0.01)
     assert res.preferred_mismatch_rad is None
+
+
+# --------------------------------------------------------------- seed_traj
+
+
+def test_resample_seed_traj_arc_length_and_degenerate():
+    from rammp_curobo.planner import _resample_seed_traj
+
+    wp = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 3.0]])  # lengths 1 and 3 (total 4)
+    out = _resample_seed_traj(wp, 5)  # arc positions 0, 1, 2, 3, 4
+    assert out.shape == (5, 2)
+    assert np.allclose(out[0], [0.0, 0.0])
+    assert np.allclose(out[1], [1.0, 0.0])
+    assert np.allclose(out[2], [1.0, 1.0])
+    assert np.allclose(out[4], [1.0, 3.0])
+
+    # degenerate zero-length path repeats waypoint 0 without dividing by zero
+    same = np.array([[0.5, -0.2], [0.5, -0.2]])
+    out_same = _resample_seed_traj(same, 4)
+    assert out_same.shape == (4, 2) and np.allclose(out_same, [0.5, -0.2])
+
+
+def test_prepare_seed_traj_unwraps_continuously_clamps_and_reorders(cpu_planner):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    start = list(p.retract_pose)
+    start[2] = 3.10  # continuous joint 3 near +pi
+    # waypoint 0 is -3.10 (+2*pi away -> should unwrap to +3.18), waypoint 1 crosses further
+    wp0 = list(start)
+    wp0[2] = -3.10
+    wp1 = list(start)
+    wp1[2] = -3.00
+    seed_ctrl, seed, err = p._prepare_seed_traj([wp0, wp1], start)
+    # `start` is prepended (wp0 is 0.08 rad from it after unwrapping)
+    assert err is None and seed.shape == (3, 7) and seed_ctrl.shape == (3, 7)
+    assert seed[0, 2] == pytest.approx(start[2], abs=1e-6)
+    assert seed[1, 2] == pytest.approx(-3.10 + 2 * math.pi, abs=1e-6)
+    assert seed[2, 2] == pytest.approx(-3.00 + 2 * math.pi, abs=1e-6)
+
+    # Crossing past a continuous joint's planning limit clips without a 2*pi jump
+    near_hi = list(start)
+    near_hi[2] = 6.0  # near +2*pi planning limit (~6.18)
+    past_hi = list(start)
+    past_hi[2] = 6.5  # past +2*pi planning limit
+    _, seed_clip, err_c = p._prepare_seed_traj([near_hi, past_hi], near_hi)
+    assert err_c is None
+    assert abs(seed_clip[1, 2] - seed_clip[0, 2]) < 0.5  # clipped, no -2*pi wrap
+
+    # Reordered Trajectory input maps cleanly into cuRobo cspace order
+    from rammp_curobo.types import Trajectory
+
+    rev_names = list(reversed(p.joint_names))
+    traj = Trajectory(
+        joint_names=rev_names,
+        positions=np.array([list(reversed(start)), list(reversed(start))]),
+        velocities=None,
+        accelerations=None,
+        dt=0.02,
+    )
+    _, seed_t, err_t = p._prepare_seed_traj(traj, start)
+    assert err_t is None and np.allclose(seed_t[0], start, atol=1e-6)
+
+
+def test_prepare_seed_traj_anchors_the_seed_to_the_start(cpu_planner):
+    """A seed that does not begin where the arm is gets `start` prepended:
+    the plan begins at the start state whatever the seed says."""
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    start = list(p.retract_pose)
+    away = list(start)
+    away[0] += 0.4
+    end = list(start)
+    end[0] += 0.8
+
+    seed_ctrl, _, err = p._prepare_seed_traj([away, end], start)
+    assert err is None and seed_ctrl.shape == (3, 7)
+    assert np.allclose(seed_ctrl[0], start, atol=1e-9)
+    assert np.allclose(seed_ctrl[1], away, atol=1e-9)
+
+    # A seed already at the start is left alone (no duplicate first point).
+    at_start, _, err_s = p._prepare_seed_traj([start, end], start)
+    assert err_s is None and at_start.shape == (2, 7)
+    assert np.allclose(at_start[0], start, atol=1e-9)
+
+
+@pytest.mark.parametrize(
+    "bad, substr",
+    [
+        ([[0.0] * 7], "at least 2"),
+        ([[0.0] * 6, [0.0] * 6], "expected (M, 7)"),
+        ([0.0] * 7, "expected (M, 7)"),
+        ([[math.nan] + [0.0] * 6, [0.0] * 7], "non-finite"),
+    ],
+)
+def test_prepare_seed_traj_rejects_bad_inputs(cpu_planner, bad, substr):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    ctrl, seed, err = p._prepare_seed_traj(bad, p.retract_pose)
+    assert ctrl is None and seed is None and err[0] == "BAD_SEED" and substr in err[1]
+
+
+def test_plan_to_joints_and_pose_refuse_bad_seed_before_curobo(cpu_planner):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    r_j = p.plan_to_joints(p.retract_pose, p.retract_pose, seed_traj=[[0.0] * 7])
+    assert not r_j.success and r_j.status == "BAD_SEED"
+    r_p = p.plan_to_pose(
+        [0.4, 0.0, 0.4], [0.0, 0.0, 0.0, 1.0], p.retract_pose, seed_traj=[[0.0] * 7]
+    )
+    assert not r_p.success and r_p.status == "BAD_SEED"
+
+
+def test_seed_deviation_arc_length_and_continuous_wrap(cpu_planner):
+    p = cpu_planner
+    seed = np.zeros((3, 7))
+    seed[1, 0] = 0.5
+    seed[2, 0] = 1.0
+    # Identical path with a 2*pi wrap on continuous joint 3 (index 2): 0 deviation
+    pos = np.zeros((5, 7))
+    pos[:, 0] = np.linspace(0.0, 1.0, 5)
+    pos[:, 2] = 2 * math.pi
+    assert p._seed_deviation(pos, seed) == pytest.approx(0.0, abs=1e-6)
+    # 0.25 rad bump on joint 1 at midpoint
+    pos[2, 1] = 0.25
+    assert p._seed_deviation(pos, seed) == pytest.approx(0.25, abs=1e-6)
+
+
+def test_splice_ramp_is_zero_until_the_tail_and_one_at_the_end():
+    from rammp_curobo.planner import SEED_SPLICE_TAIL, _splice_ramp
+
+    ramp = _splice_ramp(21).reshape(-1)
+    assert ramp[0] == 0.0 and ramp[-1] == 1.0
+    assert np.all(np.diff(ramp) >= 0.0)
+    # zero over the first 1 - SEED_SPLICE_TAIL of the horizon: the seed's shape
+    # there is untouched, only the turn onto the slot's own goal is spliced.
+    n_tail = int(round(SEED_SPLICE_TAIL * 20))
+    assert np.all(ramp[: 21 - 1 - n_tail] == 0.0)
+    assert np.all(ramp[21 - n_tail :] > 0.0)
+    # a horizon too short to carve a tail out of still ends at its own goal
+    assert _splice_ramp(2).reshape(-1).tolist() == [0.0, 1.0]
+
+
+def test_seed_trajopt_fills_all_slots_keeps_ik_goals_and_cleans_up(cpu_planner):
+    from rammp_curobo.planner import _splice_ramp
+
+    p = cpu_planner
+    seen = []
+
+    class _FakeTensor(np.ndarray):
+        def clone(self):
+            return self.copy().view(_FakeTensor)
+
+        def view(self, *shape):
+            if len(shape) == 1 and isinstance(shape[0], type):
+                return super().view(shape[0])
+            return self.reshape(*shape).view(_FakeTensor)
+
+        def repeat(self, *reps):
+            return np.tile(np.asarray(self), reps).view(_FakeTensor)
+
+        def contiguous(self):
+            return np.ascontiguousarray(self).view(_FakeTensor)
+
+    class _FakeInst:
+        action_horizon = 6
+
+    class _FakeMG:
+        trajopt_solver = _FakeInst()
+        finetune_trajopt_solver = _FakeInst()
+        finetune_js_trajopt_solver = _FakeInst()
+
+        def _solve_trajopt_from_solve_state(
+            self, goal, solve_state, act_seed=None, **kw
+        ):
+            seen.append(act_seed)
+            return "ok"
+
+    p._motion_gen = _FakeMG()
+    p._tensor = lambda a: np.asarray(a, dtype=float).view(_FakeTensor)
+    seed = np.zeros((3, 7))
+    seed[-1] = 1.0
+    goal = types.SimpleNamespace(current_state="s", goal_state="g")
+    ss = types.SimpleNamespace(num_trajopt_seeds=4)
+
+    with p._seed_trajopt(seed):
+        # Initial JS pass (act_seed=None): fills ALL 4 slots with seed
+        p._motion_gen._solve_trajopt_from_solve_state(goal, ss, act_seed=None)
+        # Initial pose pass (4D act_seed pre-built from IK): the seed goes into
+        # ALL 4 slots, spliced so each slot still ENDS at its own IK goal
+        pre = np.zeros((4, 1, 6, 7))
+        for s in range(4):
+            pre[s, 0, -1, :] = 7.0 + s  # this slot's goal IK solution
+        pre = pre.view(_FakeTensor)
+        p._motion_gen._solve_trajopt_from_solve_state(goal, ss, act_seed=pre)
+        # Finetune pass (finetune_trajopt_solver): passed through untouched
+        p._motion_gen._solve_trajopt_from_solve_state(
+            goal,
+            ss,
+            act_seed="finetune_seed",
+            trajopt_instance=p._motion_gen.finetune_trajopt_solver,
+        )
+    assert "_solve_trajopt_from_solve_state" not in vars(p._motion_gen)
+    assert seen[0].shape == (4, 1, 6, 7)
+    assert np.allclose(seen[0][:, 0, 0], 0.0) and np.allclose(seen[0][:, 0, -1], 1.0)
+    assert seen[1].shape == (4, 1, 6, 7)
+    # Every slot starts at the seed's start and ends at ITS OWN IK goal, with
+    # the end gap spread along the slot: the seed shapes the path, the IK goal
+    # decides the end branch (so preferred_joints / HOLD_LEVEL still steer it).
+    seed_h = np.array([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])  # seed resampled to H=6
+    ramp = _splice_ramp(6).reshape(-1)
+    for s in range(4):
+        goal_q = 7.0 + s
+        want = seed_h + ramp * (goal_q - 1.0)
+        assert np.allclose(seen[1][s, 0, :, 0], want)
+        assert np.allclose(seen[1][s, 0, -1], goal_q)
+    assert np.allclose(seen[1][:, 0, 0], 0.0)
+    # the turn onto each slot's own goal is confined to the horizon's tail
+    assert np.allclose(seen[1][:, 0, 2, 0], seed_h[2])
+    assert seen[2] == "finetune_seed"
+
+    # Exception inside block still removes the shadow
+    with pytest.raises(RuntimeError), p._seed_trajopt(seed):
+        raise RuntimeError("boom")
+    assert "_solve_trajopt_from_solve_state" not in vars(p._motion_gen)
+
+
+def test_seeded_js_falls_back_to_default_seeds_on_trajopt_fail(
+    cpu_planner, monkeypatch
+):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    start = list(p.retract_pose)
+    goal = list(start)
+    goal[0] += 0.3
+    calls = []
+
+    def fake_plan_js(start_state, goal_state, plan_cfg):
+        shadowed = "_solve_trajopt_from_solve_state" in vars(p._motion_gen)
+        calls.append(shadowed)
+        if shadowed:
+            return types.SimpleNamespace(success=_T(False), status="TRAJOPT_FAIL")
+        q = np.linspace(start, goal, 4)
+        ordered = types.SimpleNamespace(
+            position=_T(q), velocity=None, acceleration=None
+        )
+        plan = types.SimpleNamespace(get_ordered_joint_state=lambda names: ordered)
+        return types.SimpleNamespace(
+            success=_T(True),
+            status="OK",
+            interpolation_dt=0.02,
+            get_interpolated_plan=lambda: plan,
+        )
+
+    resets = []
+
+    class _MG:
+        def _solve_trajopt_from_solve_state(self, *a, **kw):
+            return None
+
+        def reset(self, reset_seed=False):
+            resets.append(reset_seed)
+
+    mg = _MG()
+    mg.plan_single_js = fake_plan_js
+    p._motion_gen = mg
+    p.reseed_each_plan = True
+    monkeypatch.setattr(p, "_curobo_state", lambda q: q)
+    monkeypatch.setattr(p, "_start_state", lambda q: q)
+    monkeypatch.setattr(p, "_plan_config", lambda: None)
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.ones(len(qs), dtype=bool))
+
+    mid = list(start)
+    mid[1] += 0.2
+    res = p.plan_to_joints(goal, start, method="js", seed_traj=[start, mid, goal])
+    assert res.success, res.error
+    assert calls == [True, False]  # first seeded, then unseeded fallback
+    assert resets == [True, True]  # reseeded before seeded attempt AND before fallback
+    assert res.seed_fallback is True
+    assert res.seed_deviation_rad == pytest.approx(0.2, abs=0.02)
+
+
+def test_verify_seed_homotopy_allows_same_side_and_refuses_obstacle_crossing(
+    cpu_planner, monkeypatch
+):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    seed = np.zeros((5, 7))
+    seed[:, 0] = np.linspace(0.0, 1.0, 5)
+    seed[2, 1] = -0.3
+    plan = np.zeros((5, 7))
+    plan[:, 0] = np.linspace(0.0, 1.0, 5)
+    plan[2, 1] = +0.3
+
+    # 1. Free homotopy sheet (same homotopy class) -> passes.
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.ones(len(qs), dtype=bool))
+    assert p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7) == (None, None)
+
+    # 2. Grazing seed (infeasible near lam=0) pushed monotonically out on the same side -> passes.
+    def grazing_only(qs):
+        # Infeasible only when joint 1 < -0.15 (at the seed side, not between).
+        return np.asarray(qs)[:, 1] >= -0.15
+
+    monkeypatch.setattr(p, "_feasible", grazing_only)
+    assert p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7) == (None, None)
+
+    # 3. Obstacle strictly between seed (j1=-0.3) and plan (j1=+0.3) around j1=0 -> refused.
+    def obstacle_between(qs):
+        qs = np.asarray(qs)
+        hit = (np.abs(qs[:, 0] - 0.5) < 0.2) & (np.abs(qs[:, 1]) < 0.1)
+        return ~hit
+
+    monkeypatch.setattr(p, "_feasible", obstacle_between)
+    why, skipped = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
+    assert skipped is None
+    assert why is not None and "conservative" in why and "straight-line" in why
+
+    # 4. All-False row (e.g. check_constraints raised) -> fails closed, never open.
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.zeros(len(qs), dtype=bool))
+    why_fail_closed, skipped = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
+    assert skipped is None
+    assert why_fail_closed is not None and "feasibility check" in why_fail_closed
+
+
+def test_verify_seed_homotopy_pins_the_path_ends(cpu_planner, monkeypatch):
+    """An end the plan does not share with the seed cannot raise a false
+    alarm: a near end is pinned onto the plan's, a far one skips the check."""
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+
+    def wall(lo_j0, hi_j0):
+        # Obstacle around j1 = 0 over a stretch of the path.
+        return lambda qs: ~(
+            (np.asarray(qs)[:, 0] >= lo_j0)
+            & (np.asarray(qs)[:, 0] <= hi_j0)
+            & (np.abs(np.asarray(qs)[:, 1]) < 0.05)
+        )
+
+    # Same shape, but the plan ENDS 0.3 rad off the seed's end on the far side
+    # of an obstacle (two configurations of one goal pose). Blending the two
+    # unrelated ends crosses the obstacle; pinning the seed's end onto the
+    # plan's leaves nothing to cross, so the plan is not refused.
+    seed_end = np.zeros((5, 7))
+    seed_end[:, 0] = np.linspace(0.0, 1.0, 5)
+    seed_end[:, 1] = np.linspace(0.0, -0.15, 5)
+    plan_end = np.zeros((5, 7))
+    plan_end[:, 0] = np.linspace(0.0, 1.0, 5)
+    plan_end[:, 1] = np.linspace(0.0, +0.15, 5)
+    monkeypatch.setattr(p, "_feasible", wall(0.5, 1.0))
+    assert p._verify_seed_homotopy(plan_end, seed_end, n_arc=5, n_blend=7) == (
+        None,
+        None,
+    )
+
+    # The same at the START end (a seed that does not begin where the arm is).
+    seed_start = np.zeros((5, 7))
+    seed_start[:, 0] = np.linspace(0.0, 1.0, 5)
+    seed_start[:, 1] = np.linspace(-0.15, 0.0, 5)
+    plan_start = np.zeros((5, 7))
+    plan_start[:, 0] = np.linspace(0.0, 1.0, 5)
+    plan_start[:, 1] = np.linspace(+0.15, 0.0, 5)
+    monkeypatch.setattr(p, "_feasible", wall(0.0, 0.5))
+    assert p._verify_seed_homotopy(plan_start, seed_start, n_arc=5, n_blend=7) == (
+        None,
+        None,
+    )
+
+    # A plan that ended on a far-away IK branch: pinning would shear the seed
+    # into a path nobody sent, so the check is SKIPPED, not failed.
+    branch = plan_end.copy()
+    branch[-1, 3] = 2.6  # wrist flip at the goal pose
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.zeros(len(qs), dtype=bool))
+    why, skipped = p._verify_seed_homotopy(branch, seed_end, n_arc=5, n_blend=7)
+    assert why is None
+    assert skipped is not None and "homotopy check skipped" in skipped
+    assert "149" in skipped  # 2.6 rad in degrees
+
+    # The gap it skips at is a parameter, so a caller can tighten it.
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.ones(len(qs), dtype=bool))
+    tight = p._verify_seed_homotopy(
+        plan_end, seed_end, n_arc=5, n_blend=7, max_end_gap_rad=0.1
+    )
+    assert tight[0] is None and tight[1] is not None
+    assert p._verify_seed_homotopy(
+        plan_end, seed_end, n_arc=5, n_blend=7, max_end_gap_rad=0.5
+    ) == (None, None)
+
+
+def test_plan_to_joints_refuses_homotopy_violation(cpu_planner, monkeypatch):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    start = list(p.retract_pose)
+    goal = list(start)
+    goal[0] += 0.4
+    seed_mid = list(start)
+    seed_mid[0] += 0.2
+    seed_mid[1] -= 0.3
+    plan_mid = list(start)
+    plan_mid[0] += 0.2
+    plan_mid[1] += 0.3
+
+    q = np.vstack([start, plan_mid, goal])
+    ordered = types.SimpleNamespace(position=_T(q), velocity=None, acceleration=None)
+    plan = types.SimpleNamespace(get_ordered_joint_state=lambda names: ordered)
+    ok_res = types.SimpleNamespace(
+        success=_T(True),
+        status="OK",
+        interpolation_dt=0.02,
+        get_interpolated_plan=lambda: plan,
+    )
+
+    class _MG:
+        def _solve_trajopt_from_solve_state(self, *a, **kw):
+            return None
+
+        def plan_single_js(self, *a, **kw):
+            return ok_res
+
+    p._motion_gen = _MG()
+    monkeypatch.setattr(p, "_curobo_state", lambda q: q)
+    monkeypatch.setattr(p, "_start_state", lambda q: q)
+    monkeypatch.setattr(p, "_plan_config", lambda: None)
+    # Obstacle centered at start[1] along the middle of the path
+    monkeypatch.setattr(
+        p,
+        "_feasible",
+        lambda qs: ~(
+            (np.abs(np.asarray(qs)[:, 0] - (start[0] + 0.2)) < 0.15)
+            & (np.abs(np.asarray(qs)[:, 1] - start[1]) < 0.1)
+        ),
+    )
+
+    res = p.plan_to_joints(
+        goal, start, method="auto", seed_traj=[start, seed_mid, goal]
+    )
+    assert not res.success and res.status == "HOMOTOPY_VIOLATED"
+    assert "conservative" in res.error

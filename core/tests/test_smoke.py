@@ -734,6 +734,191 @@ def test_held_preset_twice_in_a_row(planner):
     assert moved < math.radians(2), "moved %.2f deg" % math.degrees(moved)
 
 
+# --------------------------------------------------------------- seed_traj
+
+
+def test_the_trajopt_method_seed_traj_shadows_is_still_upstreams():
+    """plan_to_joints/plan_to_pose(seed_traj=...) shadows cuRobo's private
+    MotionGen._solve_trajopt_from_solve_state (CuRoboPlanner._seed_trajopt).
+    Pin its upstream signature so a cuRobo upgrade cannot silently break seeding."""
+    import inspect
+
+    from curobo.wrap.reacher.motion_gen import MotionGen
+
+    params = list(
+        inspect.signature(MotionGen._solve_trajopt_from_solve_state).parameters
+    )
+    assert params == [
+        "self",
+        "goal",
+        "solve_state",
+        "act_seed",
+        "use_nn_seed",
+        "return_all_solutions",
+        "seed_success",
+        "newton_iters",
+        "trajopt_instance",
+        "num_seeds_override",
+    ]
+
+
+def test_seed_traj_reaches_trajopt_on_joint_and_pose_goals(planner, monkeypatch):
+    mg = planner._motion_gen
+    seen = []
+    real_js = mg.js_trajopt_solver.solve_any
+    real_pose = mg.trajopt_solver.solve_any
+
+    def spy_js(solve_type, goal, seed_traj=None, *a, **kw):
+        seen.append(
+            ("js", None if seed_traj is None else seed_traj.detach().cpu().numpy())
+        )
+        return real_js(solve_type, goal, seed_traj, *a, **kw)
+
+    def spy_pose(solve_type, goal, seed_traj=None, *a, **kw):
+        seen.append(
+            ("pose", None if seed_traj is None else seed_traj.detach().cpu().numpy())
+        )
+        return real_pose(solve_type, goal, seed_traj, *a, **kw)
+
+    monkeypatch.setattr(mg.js_trajopt_solver, "solve_any", spy_js)
+    monkeypatch.setattr(mg.trajopt_solver, "solve_any", spy_pose)
+
+    start = list(planner.retract_pose)
+    mid = list(start)
+    mid[0] += 0.15
+    mid[1] += 0.10
+    goal = list(start)
+    goal[0] += 0.30
+    seed = [start, mid, goal]
+
+    res_j = planner.plan_to_joints(goal, start, method="js", seed_traj=seed)
+    assert res_j.success, res_j.error
+    assert "_solve_trajopt_from_solve_state" not in vars(mg)
+    assert res_j.seed_deviation_rad is not None and not res_j.seed_fallback
+    js_calls = [s for kind, s in seen if kind == "js" and s is not None]
+    assert js_calls, "seed_traj never reached js_trajopt_solver"
+    want_start = planner._to_curobo_order(start)
+    want_goal = planner._to_curobo_order(goal)
+    assert np.allclose(js_calls[0][:, 0, 0], want_start, atol=1e-4)
+    assert np.allclose(js_calls[0][:, 0, -1], want_goal, atol=1e-4)
+
+    seen.clear()
+    pos, quat = planner.fk(goal)
+    res_p = planner.plan_to_pose(pos, quat, start, seed_traj=seed)
+    assert res_p.success, res_p.error
+    assert "_solve_trajopt_from_solve_state" not in vars(mg)
+    assert res_p.seed_deviation_rad is not None and not res_p.seed_fallback
+    pose_calls = [s for kind, s in seen if kind == "pose" and s is not None]
+    assert pose_calls, "seed_traj never reached trajopt_solver"
+    assert np.allclose(pose_calls[0][:, 0, 0], want_start, atol=1e-4)
+    # The splice leaves each slot ending at ITS OWN goal IK solution (so
+    # preferred_joints still picks the branch), not at the seed's end: every
+    # slot's last state must be a configuration of the goal POSE.
+    for slot_end in pose_calls[0][:, 0, -1, :]:
+        by_name = dict(zip(planner._curobo_joint_names, [float(v) for v in slot_end]))
+        q_ctrl = [by_name[n] for n in planner.joint_names]
+        pos_i, _ = planner.fk(q_ctrl)
+        assert np.allclose(pos_i, pos, atol=5e-3), (pos_i, pos)
+    # ... while the middle of each slot still follows the seed, not a straight
+    # line from start to goal (that is what warm-starting is for).
+    mid_curobo = np.asarray(planner._to_curobo_order(mid))
+    straight = 0.5 * (np.asarray(want_start) + np.asarray(want_goal))
+    slot_mid = pose_calls[0][:, 0, pose_calls[0].shape[2] // 2, :]
+    assert np.abs(slot_mid - mid_curobo).max() < np.abs(straight - mid_curobo).max()
+
+
+def test_seed_traj_leaves_the_end_branch_to_preferred_joints(planner, monkeypatch):
+    """A seed shapes the path; `preferred` / `preferred_exact` (and so
+    HOLD_LEVEL, which plans with preferred_exact) still choose the
+    configuration the plan ends in. With preferred_exact every goal IK
+    solution IS `preferred`, so every trajopt seed slot must still END there
+    even though the seed ends somewhere else."""
+    mg = planner._motion_gen
+    seen = []
+    real_pose = mg.trajopt_solver.solve_any
+
+    def spy_pose(solve_type, goal, seed_traj=None, *a, **kw):
+        seen.append(None if seed_traj is None else seed_traj.detach().cpu().numpy())
+        return real_pose(solve_type, goal, seed_traj, *a, **kw)
+
+    monkeypatch.setattr(mg.trajopt_solver, "solve_any", spy_pose)
+
+    start = list(planner.retract_pose)
+    want_end = list(start)
+    want_end[0] += 0.30  # the configuration the caller wants to end in
+    pos, quat = planner.fk(want_end)
+    mid = list(start)
+    mid[0] += 0.15
+    mid[1] += 0.10
+    seed_end = list(want_end)
+    seed_end[5] += 0.40  # the seed ends 0.4 rad off it, on another wrist angle
+    seed = [start, mid, seed_end]
+
+    res = planner.plan_to_pose(
+        pos, quat, start, preferred=want_end, preferred_exact=True, seed_traj=seed
+    )
+    assert res.success, res.error
+    slots = next(s for s in seen if s is not None)
+    want = np.asarray(planner._to_curobo_order(want_end))
+    # Every slot still ends at `preferred`, not at the seed's end.
+    assert np.abs(slots[:, 0, -1, :] - want).max() < 5e-2
+    seed_curobo_end = np.asarray(planner._to_curobo_order(seed_end))
+    assert np.abs(slots[:, 0, -1, :] - seed_curobo_end).max() > 0.3
+    # ... and the plan itself ends in the preferred configuration.
+    assert res.preferred_mismatch_rad is not None
+    assert res.preferred_mismatch_rad < math.radians(10), res.preferred_mismatch_rad
+
+
+def test_seed_traj_preserves_homotopy_around_obstacle(planner):
+    """Place a real obstacle at the straight midpoint between start and goal,
+    seed cuRobo around side A (shoulder up) and side B (shoulder down), and
+    verify each plan stays on its seeded side while cross-checking one plan
+    against the opposite seed is refused as a homotopy violation."""
+    start = list(planner.retract_pose)
+    start[0] -= 0.35
+    goal = list(planner.retract_pose)
+    goal[0] += 0.35
+    mid = list(planner.retract_pose)
+    mid_pos, _ = planner.fk(mid)
+
+    mid_a = list(mid)
+    mid_a[1] -= 0.45
+    mid_b = list(mid)
+    mid_b[1] += 0.45
+    seed_a = [start, mid_a, goal]
+    seed_b = [start, mid_b, goal]
+
+    try:
+        planner.update_world(
+            [{"name": "post", "position": mid_pos, "dims": [0.10, 0.10, 0.10]}]
+        )
+        assert planner.check_state_valid(start)[0]
+        assert planner.check_state_valid(goal)[0]
+        assert not planner.check_state_valid(mid)[0]
+        assert planner.check_state_valid(mid_a)[0]
+        assert planner.check_state_valid(mid_b)[0]
+
+        res_a = planner.plan_to_joints(goal, start, method="js", seed_traj=seed_a)
+        res_b = planner.plan_to_joints(goal, start, method="js", seed_traj=seed_b)
+        assert res_a.success, res_a.error
+        assert res_b.success, res_b.error
+
+        # Each trajectory stayed on its seeded side of the obstacle (joint 2 sign).
+        j2_a = res_a.joint_traj.positions[:, 1]
+        j2_b = res_b.joint_traj.positions[:, 1]
+        assert j2_a.min() < mid[1] - 0.15
+        assert j2_b.max() > mid[1] + 0.15
+
+        # Cross-checking plan A against seed B must detect the obstacle between them.
+        bad, skipped = planner._verify_seed_homotopy(
+            res_a.joint_traj.positions, np.asarray(seed_b)
+        )
+        assert skipped is None, skipped  # both paths share start and goal
+        assert bad is not None and "conservative" in bad
+    finally:
+        planner.update_world("example:world_sim_kitchen.yaml")
+
+
 # ------------------------------------------------------------ obstacle layers
 
 

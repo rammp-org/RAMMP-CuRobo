@@ -12,6 +12,37 @@ that heading to the new version and bumps the five places the number lives.
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-12-10
+
+A minor release. `PlanToPose` and `PlanToJoints` take an optional `seed_traj`
+(#89): a nominal joint-space path that warm-starts trajopt, so a capability that
+already knows a clean route around a door or shelf gets a plan in that route's
+homotopy class, smoothed and pushed clear of what it newly sees. The seed shapes
+the path; the goal's IK, and `preferred_joints` or `hold`, still choose where it
+ends. Each action gains one field appended at the end of the goal, empty meaning
+today's behaviour, so `kinova_arm_ros2` needs no adoption commit
+(kinova-gen3-ros2#109 moves its pin anyway, to build the same interfaces).
+A caller that sends `seed_traj` needs this release on the planner side: 2.1.0
+ignores the field and plans unseeded.
+
+### Added
+
+- Optional `seed_traj` (`trajectory_msgs/JointTrajectory`, trailing field on
+  `PlanToJoints` and `PlanToPose`; `seed_traj=` keyword on
+  `CuRoboPlanner.plan_to_joints` and `plan_to_pose`) to warm-start all
+  parallel trajopt seed slots with a caller-supplied joint-space path, run a
+  conservative straight-line homotopy check in the collision world (refusing as
+  `HOMOTOPY_VIOLATED` if the straight-line blend crosses an obstacle or the
+  feasibility check fails), and report `seed_deviation_rad` / `seed_fallback`
+  on `PlanResult` and in the ROS result message. Empty defaults to today's
+  behaviour. A seed sets the shape of the path, not the configuration it ends
+  in: every seed slot keeps its own goal IK solution as its last state, so
+  `preferred_joints` and `hold` still choose the end branch. The seed is
+  anchored to the start state, the homotopy check pins the seed's ends onto the
+  plan's, and the check is skipped (`seed_homotopy_skipped`, reported in the
+  result message) when the plan ends more than 60 deg from the seed, where the
+  two paths' classes are not comparable.
+
 ## [2.1.0] — 2026-12-05
 
 A minor release. A pose goal can be steered onto the arm's preferred IK
@@ -723,4 +754,5 @@ claim about all of it:
 [2.0.1]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.1...v2.0.2
 [2.1.0]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.0.2...v2.1.0
-[unreleased]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.1.0...HEAD
+[2.2.0]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.1.0...v2.2.0
+[unreleased]: https://github.com/rammp-org/RAMMP-CuRobo/compare/v2.2.0...HEAD
