@@ -58,6 +58,7 @@ from rammp_curobo_interfaces.action import Blend, PlanToJoints, PlanToPose
 from rammp_curobo_interfaces.srv import SetWorld, UpdateScene
 from rammp_curobo_ros.conversions import (
     obstacles_from_msg,
+    seed_traj_from_msg,
     trajectory_from_msg,
     trajectory_to_msg,
 )
@@ -527,6 +528,14 @@ class RammpCuroboNode(Node):
             goal_handle.abort()
             return result
         preferred = [float(v) for v in preferred] or None
+        seed_traj, why = seed_traj_from_msg(
+            goal_handle.request.seed_traj, self.planner.joint_names
+        )
+        if why is not None:
+            result.success = False
+            result.message = self._tag(why)
+            goal_handle.abort()
+            return result
         goal = {
             "position": pos,
             "quat_xyzw": quat,
@@ -536,10 +545,13 @@ class RammpCuroboNode(Node):
         }
         if preferred is not None:
             goal["preferred_joints"] = preferred
+        if seed_traj is not None:
+            goal["seed_traj_points"] = len(seed_traj)
+        pose_kw = {"constraint": constraint, "via": via, "preferred": preferred}
+        if seed_traj is not None:
+            pose_kw["seed_traj"] = seed_traj
         res = self._plan(
-            lambda q: self.planner.plan_to_pose(
-                pos, quat, start=q, constraint=constraint, via=via, preferred=preferred
-            ),
+            lambda q: self.planner.plan_to_pose(pos, quat, start=q, **pose_kw),
             goal_handle.request.start_joints,
             log=("pose", goal),
         )
@@ -565,16 +577,27 @@ class RammpCuroboNode(Node):
             )
             goal_handle.abort()
             return result
-        if hold == PlanToJoints.Goal.HOLD_NONE:
-            plan = lambda q: self.planner.plan_to_joints(target, start=q)  # noqa: E731
-        else:
-            plan = lambda q: self.planner.plan_to_joints(  # noqa: E731
-                target, start=q, hold=hold
-            )
+        seed_traj, why = seed_traj_from_msg(
+            goal_handle.request.seed_traj, self.planner.joint_names
+        )
+        if why is not None:
+            result.success = False
+            result.message = self._tag(why)
+            goal_handle.abort()
+            return result
+        joint_kw = {}
+        if hold != PlanToJoints.Goal.HOLD_NONE:
+            joint_kw["hold"] = hold
+        if seed_traj is not None:
+            joint_kw["seed_traj"] = seed_traj
+        plan = lambda q: self.planner.plan_to_joints(target, start=q, **joint_kw)  # noqa: E731
+        log_goal = {"joints": target, "hold": hold}
+        if seed_traj is not None:
+            log_goal["seed_traj_points"] = len(seed_traj)
         res = self._plan(
             plan,
             goal_handle.request.start_joints,
-            log=("joints", {"joints": target, "hold": hold}),
+            log=("joints", log_goal),
         )
         out = self._finish_plan(goal_handle, result, res)
         # _plan returns None (busy) or a string (bad start) as sentinels —
@@ -685,6 +708,15 @@ class RammpCuroboNode(Node):
                 result.message += ", ending %.1f deg from preferred_joints" % (
                     math.degrees(res.preferred_mismatch_rad)
                 )
+            if getattr(res, "seed_deviation_rad", None) is not None:
+                result.message += ", max %.1f deg from seed_traj%s" % (
+                    math.degrees(res.seed_deviation_rad),
+                    " (default-seed fallback)"
+                    if getattr(res, "seed_fallback", False)
+                    else "",
+                )
+                if getattr(res, "seed_homotopy_skipped", None):
+                    result.message += " (homotopy check skipped: ends too far apart)"
             if getattr(res, "note", None):
                 result.message += ", " + res.note
             if res.error:

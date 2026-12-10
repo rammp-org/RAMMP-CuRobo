@@ -78,6 +78,48 @@ def _boxes(hits):
     return ", ".join("%s (%.0f mm)" % (key, depth * 1e3) for key, _, depth in hits)
 
 
+# A seed_traj whose first point is farther than this from the start state gets
+# the start prepended (_prepare_seed_traj): the plan begins at the start state,
+# so the seed has to as well to be a path the plan can be compared against.
+SEED_ANCHOR_RAD = 1e-3
+# Largest end-to-end gap (rad, any joint) between a plan and its seed_traj for
+# which the straight-line homotopy check still means something. Beyond it (a
+# pose plan that ended on another IK branch of the same pose, say) pinning the
+# seed's end onto the plan's would shear the seed into a path nobody asked for,
+# so the check is SKIPPED and reported instead of refusing a possibly fine plan.
+# 60 deg: measured on the Orin, a pose plan seeded over/under a 10 cm obstacle
+# ends 7-25 deg from its seed's end (IK picks the end, the seed only shapes the
+# path), so a tighter limit skips the check on ordinary pose plans; a changed
+# IK branch moves a joint far more than this.
+SEED_HOMOTOPY_END_GAP_RAD = math.radians(60.0)
+# Fraction of the trajopt horizon over which a seeded slot turns from the seed
+# onto that slot's own goal configuration (_seed_trajopt's splice). Shorter
+# keeps more of the seed's shape; longer makes a far-branch slot's turn gentler.
+SEED_SPLICE_TAIL = 0.25
+
+
+def _splice_ramp(horizon):
+    """`(horizon, 1)` weights, 0 until the last `SEED_SPLICE_TAIL` of the
+    horizon and rising linearly to 1 at its end: how much of a seeded trajopt
+    slot is its own goal configuration rather than the seed."""
+    n = max(1, int(round(SEED_SPLICE_TAIL * (horizon - 1))))
+    k = np.arange(horizon, dtype=float)
+    return np.clip((k - (horizon - 1 - n)) / float(n), 0.0, 1.0).reshape(-1, 1)
+
+
+def _resample_seed_traj(waypoints, horizon):
+    """Arc-length linearly resample `(M, dof)` waypoints (`M >= 2`) onto
+    `(horizon, dof)`. Degenerate zero-length paths repeat waypoint 0."""
+    wp = np.asarray(waypoints, dtype=float)
+    diffs = np.linalg.norm(np.diff(wp, axis=0), axis=1)
+    s = np.concatenate(([0.0], np.cumsum(diffs)))
+    total = float(s[-1])
+    if total <= 1e-9:
+        return np.repeat(wp[:1], horizon, axis=0)
+    u = np.linspace(0.0, total, horizon)
+    return np.column_stack([np.interp(u, s, wp[:, j]) for j in range(wp.shape[1])])
+
+
 class CuRoboPlanner:
     """One cuRobo MotionGen instance wrapped in a config-driven API.
 
@@ -399,6 +441,7 @@ class CuRoboPlanner:
         via=None,
         preferred=None,
         preferred_exact=False,
+        seed_traj=None,
     ):
         """Plan a collision-free trajectory to an end-effector pose.
 
@@ -439,6 +482,17 @@ class CuRoboPlanner:
             EVERY goal-IK seed is `preferred`, not just the first, so all
             of IK's solutions (trajopt's goal candidates) converge to it.
             Requires `preferred` (else BAD_PREFERRED).
+        seed_traj: nominal joint-space path (controller order, `(M, dof)`
+            with `M >= 2`, or a `Trajectory`) to warm-start every parallel
+            trajopt seed slot. It sets the SHAPE of the path, not the
+            configuration it ends in: each seed slot keeps its own goal IK
+            solution as its last state, so `preferred` and `preferred_exact`
+            still choose the end branch. `start` is prepended when the seed
+            does not begin there. A successful plan is checked against the
+            seed with a conservative straight-line homotopy check
+            (`HOMOTOPY_VIOLATED`), skipped when the plan ends too far from
+            the seed to compare (`seed_homotopy_skipped`). None = cuRobo's
+            default seeds.
         """
         if not self._world_ready:
             return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
@@ -483,9 +537,10 @@ class CuRoboPlanner:
         if correct and self.tool_tip_offset:
             xyz = geometry.tip_to_tool(xyz, wxyz, self.tool_tip_offset)
 
-        from curobo.types.math import Pose
-
         start, err = self._clamp_to_limits(start, "start")
+        if err is not None:
+            return PlanResult.failure(*err)
+        seed_ctrl, seed_curobo, err = self._prepare_seed_traj(seed_traj, start)
         if err is not None:
             return PlanResult.failure(*err)
         asked = preferred  # what the caller sent: the mismatch is measured to it
@@ -507,17 +562,39 @@ class CuRoboPlanner:
             if why:
                 log.warning("%s", why)
 
+        from curobo.types.math import Pose
+
         start_state = self._start_state(start)
         goal = Pose(position=self._tensor([xyz]), quaternion=self._tensor([wxyz]))
+        seed_fallback = False
         try:
             if self.reseed_each_plan:
                 # the generators AND the graph planner's roadmap, which
                 # otherwise carries over from earlier plans
                 self._motion_gen.reset(reset_seed=True)
-            with self._ik_toward(preferred, preferred_exact):
+            with (
+                self._ik_toward(preferred, preferred_exact),
+                self._seed_trajopt(seed_curobo),
+            ):
                 result = self._motion_gen.plan_single(
                     start_state, goal, self._plan_config(constraint, via)
                 )
+            if (
+                seed_curobo is not None
+                and not bool(result.success.item())
+                and self._seed_fallback_worthwhile(result.status)
+            ):
+                log.warning(
+                    "seeded plan_single failed (%s) — falling back to default seeds",
+                    result.status,
+                )
+                if self.reseed_each_plan:
+                    self._motion_gen.reset(reset_seed=True)
+                with self._ik_toward(preferred, preferred_exact):
+                    result = self._motion_gen.plan_single(
+                        start_state, goal, self._plan_config(constraint, via)
+                    )
+                seed_fallback = bool(result.success.item())
         except Exception as exc:
             # cuRobo resets the pose cost metric only on a normal return, so
             # a raise would leave this plan's hold or via in the rollouts and
@@ -558,7 +635,8 @@ class CuRoboPlanner:
                         "under a hold or via"
                     )
                 else:
-                    res = self.plan_to_joints(final, start, method="js")
+                    replan_kw = {} if seed_traj is None else {"seed_traj": seed_traj}
+                    res = self.plan_to_joints(final, start, method="js", **replan_kw)
                     if res.success:
                         res.goal_mismatch_rad = None
                         res.timing = time.monotonic() - t0
@@ -585,6 +663,21 @@ class CuRoboPlanner:
                 )
         if out.success and asked is not None and out.final_joints is not None:
             out.preferred_mismatch_rad = self._wound_distance(out.final_joints, asked)
+        if out.success and seed_ctrl is not None and out.joint_traj is not None:
+            bad, skipped = self._verify_seed_homotopy(
+                out.joint_traj.positions, seed_ctrl
+            )
+            if bad is not None:
+                return PlanResult.failure(
+                    "HOMOTOPY_VIOLATED", bad, timing=time.monotonic() - t0
+                )
+            if skipped is not None:
+                log.warning("%s", skipped)
+            out.seed_homotopy_skipped = skipped
+            out.seed_deviation_rad = self._seed_deviation(
+                out.joint_traj.positions, seed_ctrl
+            )
+            out.seed_fallback = seed_fallback
         return out
 
     def _preferred_near(self, preferred, start):
@@ -676,6 +769,336 @@ class CuRoboPlanner:
                     if hasattr(opt, "best_q"):
                         opt.best_q.zero_()
 
+    def _prepare_seed_traj(self, seed_traj, start):
+        """Validate, continuously unwrap from `start`, clamp into planning
+        limits, anchor to `start`, and reorder an optional `seed_traj` to
+        cuRobo cspace order.
+
+        A seed whose first point is more than `SEED_ANCHOR_RAD` from `start`
+        gets `start` prepended: the plan starts there whatever the seed says.
+
+        Accepts None, a `Trajectory`, or any 2D array-like `(M, dof)` with
+        `M >= 2` in controller joint order. Returns
+        `(array_controller_order, array_curobo_order, None)` or
+        `(None, None, ("BAD_SEED", reason))`.
+        """
+        if seed_traj is None:
+            return None, None, None
+        dof = len(self.joint_names)
+        if isinstance(seed_traj, Trajectory):
+            if sorted(seed_traj.joint_names) != sorted(self.joint_names):
+                return (
+                    None,
+                    None,
+                    (
+                        "BAD_SEED",
+                        "seed_traj joints [%s], expected [%s]"
+                        % (
+                            ", ".join(seed_traj.joint_names),
+                            ", ".join(self.joint_names),
+                        ),
+                    ),
+                )
+            order = [list(seed_traj.joint_names).index(j) for j in self.joint_names]
+            raw = np.asarray(seed_traj.positions, dtype=float)[:, order]
+        else:
+            try:
+                raw = np.asarray(seed_traj, dtype=float)
+            except (TypeError, ValueError):
+                return (
+                    None,
+                    None,
+                    ("BAD_SEED", "seed_traj must be a 2D array of joint positions"),
+                )
+        if raw.ndim != 2 or raw.shape[1] != dof:
+            return (
+                None,
+                None,
+                (
+                    "BAD_SEED",
+                    "seed_traj shape %s, expected (M, %d) with M >= 2"
+                    % (raw.shape, dof),
+                ),
+            )
+        if raw.shape[0] < 2:
+            return (
+                None,
+                None,
+                (
+                    "BAD_SEED",
+                    "seed_traj has %d point(s), expected at least 2" % raw.shape[0],
+                ),
+            )
+        if not np.isfinite(raw).all():
+            return None, None, ("BAD_SEED", "seed_traj contains a non-finite value")
+
+        lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        m = self.joint_limit_margin_rad
+        lo, hi = lo + m, hi - m
+        wraps = (hi - lo) >= 2 * math.pi
+
+        # Unwrap continuously starting from `start` so crossing +/-pi never
+        # introduces a 2*pi jump, then clip inside planning limits without
+        # inserting any mid-path 2*pi wrap.
+        unwrapped = raw.copy()
+        prev = np.asarray(start, dtype=float)
+        for k in range(len(unwrapped)):
+            q = unwrapped[k]
+            turns = np.round((prev - q) / (2 * math.pi))
+            q = np.where(wraps, q + 2 * math.pi * turns, q)
+            unwrapped[k] = np.clip(q, lo, hi)
+            prev = unwrapped[k]
+
+        # Anchor the seed's FIRST point to `start`. Every plan begins at the
+        # start state (trajopt holds it fixed), so a seed that begins somewhere
+        # else both wastes its first segment as a warm start and leaves the
+        # homotopy check's u=0 end comparing two unrelated configurations.
+        # Prepending `start` makes the seed a path from where the arm is.
+        q_start = np.clip(np.asarray(start, dtype=float), lo, hi)
+        if np.abs(unwrapped[0] - q_start).max() > SEED_ANCHOR_RAD:
+            unwrapped = np.vstack([q_start, unwrapped])
+
+        to_curobo = [self.joint_names.index(n) for n in self._curobo_joint_names]
+        return (
+            np.ascontiguousarray(unwrapped),
+            np.ascontiguousarray(unwrapped[:, to_curobo]),
+            None,
+        )
+
+    def _seed_deviation(self, positions, seed_ctrl):
+        """Largest joint difference (rad, continuous joints modulo 2*pi)
+        between `positions` (N, dof) and `seed_ctrl` (M, dof), matched by
+        normalized joint-space arc length."""
+        pos = np.asarray(positions, dtype=float)
+        seed = np.asarray(seed_ctrl, dtype=float)
+        if len(pos) == 0:
+            return 0.0
+        if len(pos) == 1:
+            u_pos = np.array([0.0])
+        else:
+            d_p = np.linalg.norm(np.diff(pos, axis=0), axis=1)
+            s_p = np.concatenate(([0.0], np.cumsum(d_p)))
+            u_pos = s_p / s_p[-1] if s_p[-1] > 1e-9 else np.linspace(0.0, 1.0, len(pos))
+        d_s = np.linalg.norm(np.diff(seed, axis=0), axis=1)
+        s_s = np.concatenate(([0.0], np.cumsum(d_s)))
+        u_s = s_s / s_s[-1] if s_s[-1] > 1e-9 else np.linspace(0.0, 1.0, len(seed))
+        ref = np.column_stack(
+            [np.interp(u_pos, u_s, seed[:, j]) for j in range(seed.shape[1])]
+        )
+        lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        wraps = (hi - lo) >= 2 * math.pi
+        diff = pos - ref
+        diff = np.where(wraps, (diff + math.pi) % (2 * math.pi) - math.pi, diff)
+        return float(np.abs(diff).max())
+
+    def _verify_seed_homotopy(
+        self, positions, seed_ctrl, n_arc=20, n_blend=11, max_end_gap_rad=None
+    ):
+        """Conservative straight-line homotopy check between `positions` and
+        `seed_ctrl` in the current collision world.
+
+        Returns `(refusal_reason, skipped_reason)`, each None when it does not
+        apply: `(None, None)` passed, `(reason, None)` refuse the plan,
+        `(None, reason)` the two paths' ends are too far apart to compare, so
+        nothing was checked.
+
+        A homotopy of PATHS is only defined with both ends held fixed, and the
+        plan's ends are not the seed's: `_prepare_seed_traj` anchors the seed's
+        start to the start state, but a pose goal's plan can end on a different
+        IK branch of the same pose than the seed does. So the seed's ends are
+        pinned onto the plan's with a linear-in-u correction before sampling,
+        which collapses H(0, lam) and H(1, lam) onto the plan's own endpoints:
+        a blend between two unrelated end configurations (which can sweep
+        through self-collision) can no longer be reported as a crossing. When
+        that correction would be larger than `max_end_gap_rad` (default
+        `SEED_HOMOTOPY_END_GAP_RAD`), the pinned seed is no longer the path the
+        caller sent, so the check is skipped rather than refusing the plan.
+
+        Samples the straight-line homotopy sheet H(u, lam) = (1-lam)*seed(u) +
+        lam*plan(u) across normalized joint-space arc length u in [0, 1] and
+        lam in [0, 1] in one batched `_feasible` check. A clear sheet shows the
+        plan is homotopic to the seed (on the sampled grid). This check is
+        conservative: a blocked straight-line sheet does not prove a homotopy
+        class switch (a valid curved deformation around a non-convex obstacle
+        can still be refused).
+
+        A grazing seed pushed outward monotonically on the same side
+        (`infeasible -> ... -> feasible`) is allowed. If the planned endpoint
+        at `lam=1` is reported infeasible (including when `check_constraints`
+        raises and `_feasible` returns all-False), the check fails closed.
+        """
+        pos = np.asarray(positions, dtype=float)
+        seed = np.asarray(seed_ctrl, dtype=float)
+        if len(pos) < 2 or len(seed) < 2:
+            return None, None
+        k_pts = max(2, min(int(n_arc), len(pos)))
+        u_grid = np.linspace(0.0, 1.0, k_pts)
+
+        def _at_arc(arr):
+            d = np.linalg.norm(np.diff(arr, axis=0), axis=1)
+            s = np.concatenate(([0.0], np.cumsum(d)))
+            u = s / s[-1] if s[-1] > 1e-9 else np.linspace(0.0, 1.0, len(arr))
+            return np.column_stack(
+                [np.interp(u_grid, u, arr[:, j]) for j in range(arr.shape[1])]
+            )
+
+        p_u = _at_arc(pos)
+        s_u = _at_arc(seed)
+        # Align continuous joints onto p_u's branch so H(u, lam) interpolates the short way
+        lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        wraps = (hi - lo) >= 2 * math.pi
+        turns = np.round((p_u - s_u) / (2 * math.pi))
+        s_u = np.where(wraps, s_u + 2 * math.pi * turns, s_u)
+
+        # Pin the seed's ends onto the plan's (fixed-endpoint homotopy). Both
+        # gaps are what the plan did NOT get from the seed: the start gap is
+        # whatever survived anchoring, the end gap is the IK branch (or joint
+        # goal) trajopt chose. A gap too big to pin leaves the paths
+        # incomparable: skip, do not refuse.
+        gap_0 = p_u[0] - s_u[0]
+        gap_1 = p_u[-1] - s_u[-1]
+        gap = float(max(np.abs(gap_0).max(), np.abs(gap_1).max()))
+        tol = SEED_HOMOTOPY_END_GAP_RAD if max_end_gap_rad is None else max_end_gap_rad
+        if gap > tol:
+            return None, (
+                "homotopy check skipped: the plan ends %.1f deg from seed_traj "
+                "(limit %.1f deg), too far to compare the two paths' classes"
+                % (math.degrees(gap), math.degrees(tol))
+            )
+        s_u = s_u + (1.0 - u_grid)[:, None] * gap_0 + u_grid[:, None] * gap_1
+
+        lams = np.linspace(0.0, 1.0, int(n_blend))
+        # (k_pts, n_blend, dof)
+        sheet = (1.0 - lams[None, :, None]) * s_u[:, None, :] + lams[
+            None, :, None
+        ] * p_u[:, None, :]
+        feas = self._feasible(sheet.reshape(-1, pos.shape[1])).reshape(k_pts, len(lams))
+        for idx in range(k_pts):
+            row = feas[idx]
+            if not row[-1]:
+                return (
+                    "cannot verify homotopy with seed_traj: planned state at "
+                    "%.0f%% along the path failed the feasibility check "
+                    "(conservative straight-line check)" % (100.0 * u_grid[idx],),
+                    None,
+                )
+            # Find first feasible state along lam: once feasible, any later
+            # infeasible state before the feasible plan at lam=1 blocks the
+            # straight-line deformation between seed(u) and plan(u).
+            first_ok = int(np.argmax(row))
+            if first_ok < len(row) - 1 and not row[first_ok:].all():
+                return (
+                    "cannot verify homotopy with seed_traj: straight-line blend "
+                    "crossed an obstacle at %.0f%% along the path (conservative "
+                    "check)" % (100.0 * u_grid[idx],),
+                    None,
+                )
+        return None, None
+
+    @staticmethod
+    def _seed_fallback_worthwhile(status):
+        """Whether retrying with cuRobo's default seeds could succeed after a
+        seeded attempt failed. Skip retries for start-state or IK failures that
+        do not depend on the trajectory seed."""
+        s = str(status).upper().replace(" ", "_")
+        return not any(k in s for k in ("INVALID_START", "IK_FAIL", "NO_IK"))
+
+    @contextlib.contextmanager
+    def _seed_trajopt(self, seed_curobo):
+        """For the block, warm-start ALL parallel seed slots of cuRobo's
+        initial trajectory optimization pass with `seed_curobo` (cuRobo cspace
+        order, `(M, dof)`).
+
+        Filling all seed slots avoids competing default linear seeds pulling
+        the solution into a different homotopy class; if the all-seed solve
+        fails, callers fall back to cuRobo's default seeds.
+
+        Each slot KEEPS its own final state where cuRobo built one (a pose
+        goal's per-slot IK solution, including the ones `preferred` /
+        `preferred_exact` steered): the seed sets the shape of the path, not
+        the IK branch it ends on. See the splice below.
+
+        cuRobo v0.7.8's `plan_single` and `plan_single_js` take no seed
+        trajectory argument; shadowing `MotionGen._solve_trajopt_from_solve_state`
+        on the instance lets us fill the seed batch on `trajopt_solver` and
+        `js_trajopt_solver` while leaving `finetune_*_solver` untouched and
+        preserving CUDA graph shapes (`num_seeds` unchanged). Removed in
+        `finally`.
+        """
+        if seed_curobo is None:
+            yield
+            return
+        mg = self._motion_gen
+        orig = mg._solve_trajopt_from_solve_state
+
+        def solve_trajopt(
+            goal,
+            solve_state,
+            act_seed=None,
+            use_nn_seed=False,
+            return_all_solutions=False,
+            seed_success=None,
+            newton_iters=None,
+            trajopt_instance=None,
+            num_seeds_override=None,
+        ):
+            inst = mg.trajopt_solver if trajopt_instance is None else trajopt_instance
+            finetune_solvers = (
+                getattr(mg, "finetune_trajopt_solver", None),
+                getattr(mg, "finetune_js_trajopt_solver", None),
+            )
+            if inst not in finetune_solvers:
+                resampled = _resample_seed_traj(seed_curobo, inst.action_horizon)
+                seed_t = self._tensor(resampled)
+                if act_seed is None:
+                    n_seeds = (
+                        solve_state.num_trajopt_seeds
+                        if num_seeds_override is None
+                        else num_seeds_override
+                    )
+                    act_seed = (
+                        seed_t.view(1, 1, inst.action_horizon, seed_t.shape[-1])
+                        .repeat(n_seeds, 1, 1, 1)
+                        .contiguous()
+                    )
+                else:
+                    # cuRobo already built one seed per slot, each ENDING at
+                    # one of the goal's IK solutions (the ones `_ik_toward`
+                    # steered with `preferred` / `preferred_exact`, and the
+                    # exact preset HOLD_LEVEL plans to). Overwriting a slot
+                    # whole would throw that end away and let the seed pick
+                    # the end branch. Splice instead: every slot follows the
+                    # seed, then turns onto its OWN goal over the last
+                    # SEED_SPLICE_TAIL of the horizon. The turn is confined to
+                    # the tail so that a slot whose IK goal sits on a far
+                    # branch does not drag the whole seed (and the homotopy
+                    # class it was sent for) across the scene with it.
+                    act_seed = act_seed.clone()
+                    ramp = self._tensor(_splice_ramp(inst.action_horizon))
+                    if act_seed.ndim == 4:
+                        goal_q = act_seed[:, 0, -1:, :]  # (n_seeds, 1, dof)
+                        act_seed[:, 0, :, :] = seed_t + ramp * (goal_q - seed_t[-1:])
+                    elif act_seed.ndim == 3:
+                        goal_q = act_seed[:, -1:, :]
+                        act_seed[:, :, :] = seed_t + ramp * (goal_q - seed_t[-1:])
+            return orig(
+                goal,
+                solve_state,
+                act_seed=act_seed,
+                use_nn_seed=use_nn_seed,
+                return_all_solutions=return_all_solutions,
+                seed_success=seed_success,
+                newton_iters=newton_iters,
+                trajopt_instance=trajopt_instance,
+                num_seeds_override=num_seeds_override,
+            )
+
+        mg._solve_trajopt_from_solve_state = solve_trajopt
+        try:
+            yield
+        finally:
+            del mg._solve_trajopt_from_solve_state
+
     def _reset_pose_cost_metric(self):
         from curobo.rollout.cost.pose_cost import PoseCostMetric
 
@@ -756,7 +1179,7 @@ class CuRoboPlanner:
             )
         )
 
-    def plan_to_joints(self, q_goal, start, method=None, hold=None):
+    def plan_to_joints(self, q_goal, start, method=None, hold=None, seed_traj=None):
         """Plan a collision-free trajectory to a joint configuration.
 
         method 'auto' (default): try native plan_single_js — exact joint
@@ -782,6 +1205,11 @@ class CuRoboPlanner:
         position is out of reach at the start's tilt. Any other hold
         (HOLD_FIXED included: a preset cannot keep the whole orientation)
         is BAD_CONSTRAINT.
+
+        seed_traj: as plan_to_pose's — a nominal joint-space path warm-starting
+        every trajopt seed slot, anchored to `start`, shaping the path without
+        deciding the configuration it ends in (so a HOLD_LEVEL preset, which
+        plans with preferred_exact, still ends in the preset's shape).
         """
         if not self._world_ready:
             return PlanResult.failure("WORLD_UNAVAILABLE", _WORLD_UNAVAILABLE)
@@ -805,13 +1233,21 @@ class CuRoboPlanner:
         start, err = self._clamp_to_limits(start, "start")
         if err is not None:
             return PlanResult.failure(*err)
+        seed_ctrl, seed_curobo, err = self._prepare_seed_traj(seed_traj, start)
+        if err is not None:
+            return PlanResult.failure(*err)
         if hold == constraints.HOLD_LEVEL:
-            return self._plan_held_preset(q_goal, start, t0)
+            return (
+                self._plan_held_preset(q_goal, start, t0)
+                if seed_traj is None
+                else self._plan_held_preset(q_goal, start, t0, seed_traj=seed_traj)
+            )
         method = method or self.joint_space_method
+        seed_kw = {} if seed_traj is None else {"seed_traj": seed_traj}
 
         if method == "auto":
-            res = self.plan_to_joints(q_goal, start=start, method="js")
-            if res.success:
+            res = self.plan_to_joints(q_goal, start=start, method="js", **seed_kw)
+            if res.success or res.status == "HOMOTOPY_VIOLATED":
                 return res
             # the error too: it names the boxes the joint goal reaches into,
             # which the fallback's result, about a pose, cannot
@@ -820,17 +1256,34 @@ class CuRoboPlanner:
                 res.status,
                 res.error,
             )
-            res = self.plan_to_joints(q_goal, start=start, method="fk_pose")
+            res = self.plan_to_joints(q_goal, start=start, method="fk_pose", **seed_kw)
             res.timing = time.monotonic() - t0
             return res
         if method == "js":
             goal = self._curobo_state(q_goal)
+            seed_fallback = False
             try:
                 if self.reseed_each_plan:
                     self._motion_gen.reset(reset_seed=True)
-                result = self._motion_gen.plan_single_js(
-                    self._start_state(start), goal, self._plan_config()
-                )
+                with self._seed_trajopt(seed_curobo):
+                    result = self._motion_gen.plan_single_js(
+                        self._start_state(start), goal, self._plan_config()
+                    )
+                if (
+                    seed_curobo is not None
+                    and not bool(result.success.item())
+                    and self._seed_fallback_worthwhile(result.status)
+                ):
+                    log.warning(
+                        "seeded plan_single_js failed (%s) — falling back to default seeds",
+                        result.status,
+                    )
+                    if self.reseed_each_plan:
+                        self._motion_gen.reset(reset_seed=True)
+                    result = self._motion_gen.plan_single_js(
+                        self._start_state(start), goal, self._plan_config()
+                    )
+                    seed_fallback = bool(result.success.item())
             except Exception as exc:
                 return PlanResult.failure(
                     "EXCEPTION",
@@ -838,11 +1291,31 @@ class CuRoboPlanner:
                     timing=time.monotonic() - t0,
                 )
             res = self._finish(result, t0, q_goal=q_goal)
+            if res.success and seed_ctrl is not None and res.joint_traj is not None:
+                bad, skipped = self._verify_seed_homotopy(
+                    res.joint_traj.positions, seed_ctrl
+                )
+                if bad is not None:
+                    return PlanResult.failure(
+                        "HOMOTOPY_VIOLATED", bad, timing=time.monotonic() - t0
+                    )
+                if skipped is not None:
+                    log.warning("%s", skipped)
+                res.seed_homotopy_skipped = skipped
+                res.seed_deviation_rad = self._seed_deviation(
+                    res.joint_traj.positions, seed_ctrl
+                )
+                res.seed_fallback = seed_fallback
             return self._with_failure_note(res, result, start, q_goal=q_goal)
         if method == "fk_pose":
             pos, wxyz = self.fk(q_goal, quat_order="wxyz")
             res = self.plan_to_pose(
-                pos, wxyz, start=start, quat_order="wxyz", apply_tool_correction=False
+                pos,
+                wxyz,
+                start=start,
+                quat_order="wxyz",
+                apply_tool_correction=False,
+                **seed_kw,
             )
             res.timing = time.monotonic() - t0
             if res.joint_traj is not None:
@@ -854,7 +1327,7 @@ class CuRoboPlanner:
             "joint-space method must be 'auto', 'js', or 'fk_pose', got %r" % method
         )
 
-    def _plan_held_preset(self, preset, start, t0):
+    def _plan_held_preset(self, preset, start, t0, seed_traj=None):
         """plan_to_joints(preset, start, hold=HOLD_LEVEL), both checked."""
         from curobo.types.math import Pose
 
@@ -912,6 +1385,7 @@ class CuRoboPlanner:
                 "max_preset_shape_deg %.1f)" % (arm_deg, self.max_preset_shape_deg),
                 timing=time.monotonic() - t0,
             )
+        held_kw = {} if seed_traj is None else {"seed_traj": seed_traj}
         res = self.plan_to_pose(
             pos,
             xyzw,
@@ -920,6 +1394,7 @@ class CuRoboPlanner:
             constraint=PoseConstraint(hold=constraints.HOLD_LEVEL),
             preferred=goal.tolist(),
             preferred_exact=True,
+            **held_kw,
         )
         res.timing = time.monotonic() - t0
         if not res.success or res.final_joints is None:
