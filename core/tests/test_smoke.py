@@ -734,6 +734,88 @@ def test_held_preset_twice_in_a_row(planner):
     assert moved < math.radians(2), "moved %.2f deg" % math.degrees(moved)
 
 
+# --------------------------------------------------------------- seed_traj
+
+
+def test_the_trajopt_method_seed_traj_shadows_is_still_upstreams():
+    """plan_to_joints/plan_to_pose(seed_traj=...) shadows cuRobo's private
+    MotionGen._solve_trajopt_from_solve_state (CuRoboPlanner._seed_trajopt) and
+    calls TrajOptSolver.get_seeds to keep CUDA-graph shapes fixed. Pin both
+    upstream signatures so a cuRobo upgrade cannot silently break seeding."""
+    import inspect
+
+    from curobo.wrap.reacher.motion_gen import MotionGen
+    from curobo.wrap.reacher.trajopt import TrajOptSolver
+
+    params = list(
+        inspect.signature(MotionGen._solve_trajopt_from_solve_state).parameters
+    )
+    assert params == [
+        "self",
+        "goal",
+        "solve_state",
+        "act_seed",
+        "use_nn_seed",
+        "return_all_solutions",
+        "seed_success",
+        "newton_iters",
+        "trajopt_instance",
+        "num_seeds_override",
+    ]
+    seed_params = list(inspect.signature(TrajOptSolver.get_seeds).parameters)
+    assert seed_params == ["self", "start_state", "goal_state", "num_seeds"]
+
+
+def test_seed_traj_reaches_trajopt_on_joint_and_pose_goals(planner, monkeypatch):
+    mg = planner._motion_gen
+    seen = []
+    real_js = mg.js_trajopt_solver.solve_any
+    real_pose = mg.trajopt_solver.solve_any
+
+    def spy_js(solve_type, goal, seed_traj=None, *a, **kw):
+        seen.append(
+            ("js", None if seed_traj is None else seed_traj.detach().cpu().numpy())
+        )
+        return real_js(solve_type, goal, seed_traj, *a, **kw)
+
+    def spy_pose(solve_type, goal, seed_traj=None, *a, **kw):
+        seen.append(
+            ("pose", None if seed_traj is None else seed_traj.detach().cpu().numpy())
+        )
+        return real_pose(solve_type, goal, seed_traj, *a, **kw)
+
+    monkeypatch.setattr(mg.js_trajopt_solver, "solve_any", spy_js)
+    monkeypatch.setattr(mg.trajopt_solver, "solve_any", spy_pose)
+
+    start = list(planner.retract_pose)
+    mid = list(start)
+    mid[0] += 0.15
+    mid[1] += 0.10
+    goal = list(start)
+    goal[0] += 0.30
+    seed = [start, mid, goal]
+
+    res_j = planner.plan_to_joints(goal, start, method="js", seed_traj=seed)
+    assert res_j.success, res_j.error
+    assert "_solve_trajopt_from_solve_state" not in vars(mg)
+    js_calls = [s for kind, s in seen if kind == "js" and s is not None]
+    assert js_calls, "seed_traj never reached js_trajopt_solver"
+    want_start = planner._to_curobo_order(start)
+    want_goal = planner._to_curobo_order(goal)
+    assert np.allclose(js_calls[0][0, 0, 0], want_start, atol=1e-4)
+    assert np.allclose(js_calls[0][0, 0, -1], want_goal, atol=1e-4)
+
+    seen.clear()
+    pos, quat = planner.fk(goal)
+    res_p = planner.plan_to_pose(pos, quat, start, seed_traj=seed)
+    assert res_p.success, res_p.error
+    assert "_solve_trajopt_from_solve_state" not in vars(mg)
+    pose_calls = [s for kind, s in seen if kind == "pose" and s is not None]
+    assert pose_calls, "seed_traj never reached trajopt_solver"
+    assert np.allclose(pose_calls[0][0, 0, 0], want_start, atol=1e-4)
+    assert np.allclose(pose_calls[0][0, 0, -1], want_goal, atol=1e-4)
+
+
 # ------------------------------------------------------------ obstacle layers
 
 

@@ -733,8 +733,8 @@ def test_blend_legs_does_not_cut_a_corner_that_collides(blend_planner):
     # the corner, which the planned legs never enter
     legs = _legs(blend_planner, *CORNER)
     free = blend_planner.blend_legs(legs, [0.05], [1.0, 1.0])
-    blend_planner.feasible = lambda qs: ~(
-        (np.asarray(qs)[:, 0] < 0.4 - 1e-9) & (np.asarray(qs)[:, 1] > 1e-9)
+    blend_planner.feasible = lambda qs: (
+        ~((np.asarray(qs)[:, 0] < 0.4 - 1e-9) & (np.asarray(qs)[:, 1] > 1e-9))
     )
     res = blend_planner.blend_legs(legs, [0.05])
     assert res.success, res.error
@@ -1336,3 +1336,148 @@ def test_held_goal_mismatch_is_the_end_to_the_chosen_goal(held, monkeypatch):
     assert res.success, res.error
     assert res.goal_mismatch_rad == pytest.approx(0.01)
     assert res.preferred_mismatch_rad is None
+
+
+# --------------------------------------------------------------- seed_traj
+
+
+def test_resample_seed_traj_arc_length_and_degenerate():
+    from rammp_curobo.planner import _resample_seed_traj
+
+    wp = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 3.0]])  # lengths 1 and 3 (total 4)
+    out = _resample_seed_traj(wp, 5)  # arc positions 0, 1, 2, 3, 4
+    assert out.shape == (5, 2)
+    assert np.allclose(out[0], [0.0, 0.0])
+    assert np.allclose(out[1], [1.0, 0.0])
+    assert np.allclose(out[2], [1.0, 1.0])
+    assert np.allclose(out[4], [1.0, 3.0])
+
+    # degenerate zero-length path repeats waypoint 0 without dividing by zero
+    same = np.array([[0.5, -0.2], [0.5, -0.2]])
+    out_same = _resample_seed_traj(same, 4)
+    assert out_same.shape == (4, 2) and np.allclose(out_same, [0.5, -0.2])
+
+
+def test_prepare_seed_traj_unwraps_continuously_clamps_and_reorders(cpu_planner):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    start = list(p.retract_pose)
+    start[2] = 3.10  # continuous joint 3 near +pi
+    # waypoint 0 is -3.10 (+2*pi away -> should unwrap to +3.18), waypoint 1 crosses further
+    wp0 = list(start)
+    wp0[2] = -3.10
+    wp1 = list(start)
+    wp1[2] = -3.00
+    seed, err = p._prepare_seed_traj([wp0, wp1], start)
+    assert err is None and seed.shape == (2, 7)
+    assert seed[0, 2] == pytest.approx(-3.10 + 2 * math.pi, abs=1e-6)
+    assert seed[1, 2] == pytest.approx(-3.00 + 2 * math.pi, abs=1e-6)
+
+    # Reordered Trajectory input maps cleanly into cuRobo cspace order
+    from rammp_curobo.types import Trajectory
+
+    rev_names = list(reversed(p.joint_names))
+    traj = Trajectory(
+        joint_names=rev_names,
+        positions=np.array([list(reversed(start)), list(reversed(start))]),
+        velocities=None,
+        accelerations=None,
+        dt=0.02,
+    )
+    seed_t, err_t = p._prepare_seed_traj(traj, start)
+    assert err_t is None and np.allclose(seed_t[0], start, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "bad, substr",
+    [
+        ([[0.0] * 7], "at least 2"),
+        ([[0.0] * 6, [0.0] * 6], "expected (M, 7)"),
+        ([0.0] * 7, "expected (M, 7)"),
+        ([[math.nan] + [0.0] * 6, [0.0] * 7], "non-finite"),
+    ],
+)
+def test_prepare_seed_traj_rejects_bad_inputs(cpu_planner, bad, substr):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    seed, err = p._prepare_seed_traj(bad, p.retract_pose)
+    assert seed is None and err[0] == "BAD_SEED" and substr in err[1]
+
+
+def test_plan_to_joints_and_pose_refuse_bad_seed_before_curobo(cpu_planner):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    r_j = p.plan_to_joints(p.retract_pose, p.retract_pose, seed_traj=[[0.0] * 7])
+    assert not r_j.success and r_j.status == "BAD_SEED"
+    r_p = p.plan_to_pose(
+        [0.4, 0.0, 0.4], [0.0, 0.0, 0.0, 1.0], p.retract_pose, seed_traj=[[0.0] * 7]
+    )
+    assert not r_p.success and r_p.status == "BAD_SEED"
+
+
+def test_seed_trajopt_injects_slot_0_preserves_finetune_and_cleans_up(cpu_planner):
+    p = cpu_planner
+    seen = []
+
+    class _FakeTensor(np.ndarray):
+        def clone(self):
+            return self.copy().view(_FakeTensor)
+
+        def transpose(self, d0, d1):
+            return np.swapaxes(self, d0, d1).view(_FakeTensor)
+
+        def contiguous(self):
+            return np.ascontiguousarray(self).view(_FakeTensor)
+
+    class _FakeInst:
+        action_horizon = 6
+
+        def get_seeds(self, cur, goal, num_seeds=4):
+            return np.full((1, num_seeds, self.action_horizon, 7), 9.0).view(
+                _FakeTensor
+            )
+
+    class _FakeMG:
+        trajopt_solver = _FakeInst()
+        finetune_trajopt_solver = _FakeInst()
+        finetune_js_trajopt_solver = _FakeInst()
+
+        def _solve_trajopt_from_solve_state(
+            self, goal, solve_state, act_seed=None, **kw
+        ):
+            seen.append(act_seed)
+            return "ok"
+
+    p._motion_gen = _FakeMG()
+    p._tensor = lambda a: np.asarray(a, dtype=float).view(_FakeTensor)
+    seed = np.zeros((3, 7))
+    seed[-1] = 1.0
+    goal = types.SimpleNamespace(current_state="s", goal_state="g")
+    ss = types.SimpleNamespace(num_trajopt_seeds=4)
+
+    with p._seed_trajopt(seed):
+        # Initial JS pass (act_seed=None): injects seed in slot 0, keeps default in 1..3
+        p._motion_gen._solve_trajopt_from_solve_state(goal, ss, act_seed=None)
+        # Initial pose pass (4D act_seed pre-built from IK): overwrites slot 0, keeps 1..3
+        pre = np.full((4, 1, 6, 7), 7.0).view(_FakeTensor)
+        p._motion_gen._solve_trajopt_from_solve_state(goal, ss, act_seed=pre)
+        # Finetune pass (finetune_trajopt_solver): passed through untouched
+        p._motion_gen._solve_trajopt_from_solve_state(
+            goal,
+            ss,
+            act_seed="finetune_seed",
+            trajopt_instance=p._motion_gen.finetune_trajopt_solver,
+        )
+    assert "_solve_trajopt_from_solve_state" not in vars(p._motion_gen)
+    assert seen[0].shape == (4, 1, 6, 7)
+    assert np.allclose(seen[0][0, 0, 0], 0.0) and np.allclose(seen[0][0, 0, -1], 1.0)
+    assert np.allclose(seen[0][1:, 0], 9.0)
+    assert seen[1].shape == (4, 1, 6, 7)
+    assert np.allclose(seen[1][0, 0, 0], 0.0) and np.allclose(seen[1][0, 0, -1], 1.0)
+    assert np.allclose(seen[1][1:, 0], 7.0)
+    assert seen[2] == "finetune_seed"
+
+    # Exception inside block still removes the shadow
+    with pytest.raises(RuntimeError), p._seed_trajopt(seed):
+        raise RuntimeError("boom")
+    assert "_solve_trajopt_from_solve_state" not in vars(p._motion_gen)

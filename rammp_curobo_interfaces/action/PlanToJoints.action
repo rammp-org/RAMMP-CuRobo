@@ -28,6 +28,21 @@ float64[] start_joints
 uint8 HOLD_NONE=0     # exact target_joints (native joint-space plan, or FK fallback)
 uint8 HOLD_LEVEL=1    # keep the start's tilt; end at the target's shape, wrist free
 uint8 hold 0
+# --- appended 2026-12-10. An older client sends no `seed_traj`, and an absent
+# trailing field deserialises empty: exactly today's behaviour. Appended at the
+# end: a MINOR bump under the same CONTRIBUTING.md carve-out as `hold`.
+#
+# `seed_traj`: optional joint-space path (positions only, rad) to warm-start
+# cuRobo's trajectory optimizer. Empty (`points` empty, the default) = cuRobo's
+# own linear/default seeds. When non-empty, `points` must have at least 2 finite
+# configurations (velocities, accelerations and timestamps are ignored; if
+# `joint_names` is given it must match the planner's joints in any order, else
+# positions are taken in the planner's joint order). The path is unwrapped
+# continuously from `start_joints`, clamped to planning limits, arc-length
+# resampled to cuRobo's action horizon, and placed into the trajopt seed batch
+# alongside cuRobo's own default seeds so cuRobo still explores if the seed is
+# infeasible. A malformed non-empty seed fails the goal before planning.
+trajectory_msgs/JointTrajectory seed_traj
 ---
 bool success
 string message

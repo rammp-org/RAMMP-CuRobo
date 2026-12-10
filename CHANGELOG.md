@@ -12,6 +12,14 @@ that heading to the new version and bumps the five places the number lives.
 
 ## [Unreleased]
 
+### Added
+
+- Optional `seed_traj` (`trajectory_msgs/JointTrajectory`, trailing field on
+  `PlanToJoints` and `PlanToPose`; `seed_traj=` keyword on
+  `CuRoboPlanner.plan_to_joints` and `plan_to_pose`) to warm-start cuRobo's
+  trajectory optimizer with a caller-supplied joint-space path alongside
+  cuRobo's own default seeds. Empty defaults to today's behaviour.
+
 ## [2.1.0] — 2026-12-05
 
 A minor release. A pose goal can be steered onto the arm's preferred IK

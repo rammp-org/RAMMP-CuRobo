@@ -102,6 +102,19 @@ ApproachVia approach_via
 # field existed. A non-empty vector of the wrong length or with a non-finite
 # value fails the goal.
 float64[] preferred_joints
+# --- appended 2026-12-10. Appended at the very end with an empty default, so
+# an older client's goal reads as empty: a MINOR bump under the same carve-out.
+#
+# `seed_traj`: optional joint-space path (positions only, rad) to warm-start
+# cuRobo's trajectory optimizer. Empty (`points` empty, the default) = cuRobo's
+# own default seeds. When non-empty, `points` must have at least 2 finite
+# configurations (velocities, accelerations and timestamps are ignored; if
+# `joint_names` is given it must match the planner's joints in any order, else
+# positions are taken in the planner's joint order). Unwrapped continuously
+# from `start_joints`, clamped to planning limits, arc-length resampled to
+# cuRobo's action horizon, and injected into the trajopt seed batch alongside
+# cuRobo's default seeds. A malformed non-empty seed fails the goal.
+trajectory_msgs/JointTrajectory seed_traj
 ---
 bool success
 string message                              # failure explanation when !success

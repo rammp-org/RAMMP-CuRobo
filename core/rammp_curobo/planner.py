@@ -78,6 +78,19 @@ def _boxes(hits):
     return ", ".join("%s (%.0f mm)" % (key, depth * 1e3) for key, _, depth in hits)
 
 
+def _resample_seed_traj(waypoints, horizon):
+    """Arc-length linearly resample `(M, dof)` waypoints (`M >= 2`) onto
+    `(horizon, dof)`. Degenerate zero-length paths repeat waypoint 0."""
+    wp = np.asarray(waypoints, dtype=float)
+    diffs = np.linalg.norm(np.diff(wp, axis=0), axis=1)
+    s = np.concatenate(([0.0], np.cumsum(diffs)))
+    total = float(s[-1])
+    if total <= 1e-9:
+        return np.repeat(wp[:1], horizon, axis=0)
+    u = np.linspace(0.0, total, horizon)
+    return np.column_stack([np.interp(u, s, wp[:, j]) for j in range(wp.shape[1])])
+
+
 class CuRoboPlanner:
     """One cuRobo MotionGen instance wrapped in a config-driven API.
 
@@ -399,6 +412,7 @@ class CuRoboPlanner:
         via=None,
         preferred=None,
         preferred_exact=False,
+        seed_traj=None,
     ):
         """Plan a collision-free trajectory to an end-effector pose.
 
@@ -483,9 +497,10 @@ class CuRoboPlanner:
         if correct and self.tool_tip_offset:
             xyz = geometry.tip_to_tool(xyz, wxyz, self.tool_tip_offset)
 
-        from curobo.types.math import Pose
-
         start, err = self._clamp_to_limits(start, "start")
+        if err is not None:
+            return PlanResult.failure(*err)
+        seed_curobo, err = self._prepare_seed_traj(seed_traj, start)
         if err is not None:
             return PlanResult.failure(*err)
         asked = preferred  # what the caller sent: the mismatch is measured to it
@@ -507,6 +522,8 @@ class CuRoboPlanner:
             if why:
                 log.warning("%s", why)
 
+        from curobo.types.math import Pose
+
         start_state = self._start_state(start)
         goal = Pose(position=self._tensor([xyz]), quaternion=self._tensor([wxyz]))
         try:
@@ -514,7 +531,10 @@ class CuRoboPlanner:
                 # the generators AND the graph planner's roadmap, which
                 # otherwise carries over from earlier plans
                 self._motion_gen.reset(reset_seed=True)
-            with self._ik_toward(preferred, preferred_exact):
+            with (
+                self._ik_toward(preferred, preferred_exact),
+                self._seed_trajopt(seed_curobo),
+            ):
                 result = self._motion_gen.plan_single(
                     start_state, goal, self._plan_config(constraint, via)
                 )
@@ -558,7 +578,9 @@ class CuRoboPlanner:
                         "under a hold or via"
                     )
                 else:
-                    res = self.plan_to_joints(final, start, method="js")
+                    res = self.plan_to_joints(
+                        final, start, method="js", seed_traj=seed_traj
+                    )
                     if res.success:
                         res.goal_mismatch_rad = None
                         res.timing = time.monotonic() - t0
@@ -676,6 +698,147 @@ class CuRoboPlanner:
                     if hasattr(opt, "best_q"):
                         opt.best_q.zero_()
 
+    def _prepare_seed_traj(self, seed_traj, start):
+        """Validate, continuously unwrap from `start`, clamp into planning
+        limits, and reorder an optional `seed_traj` to cuRobo cspace order.
+
+        Accepts None, a `Trajectory`, or any 2D array-like `(M, dof)` with
+        `M >= 2` in controller joint order. Returns `(array_curobo_order, None)`
+        or `(None, ("BAD_SEED", reason))`.
+        """
+        if seed_traj is None:
+            return None, None
+        dof = len(self.joint_names)
+        if isinstance(seed_traj, Trajectory):
+            if sorted(seed_traj.joint_names) != sorted(self.joint_names):
+                return None, (
+                    "BAD_SEED",
+                    "seed_traj joints [%s], expected [%s]"
+                    % (", ".join(seed_traj.joint_names), ", ".join(self.joint_names)),
+                )
+            order = [list(seed_traj.joint_names).index(j) for j in self.joint_names]
+            raw = np.asarray(seed_traj.positions, dtype=float)[:, order]
+        else:
+            try:
+                raw = np.asarray(seed_traj, dtype=float)
+            except (TypeError, ValueError):
+                return None, (
+                    "BAD_SEED",
+                    "seed_traj must be a 2D array of joint positions",
+                )
+        if raw.ndim != 2 or raw.shape[1] != dof:
+            return None, (
+                "BAD_SEED",
+                "seed_traj shape %s, expected (M, %d) with M >= 2" % (raw.shape, dof),
+            )
+        if raw.shape[0] < 2:
+            return None, (
+                "BAD_SEED",
+                "seed_traj has %d point(s), expected at least 2" % raw.shape[0],
+            )
+        if not np.isfinite(raw).all():
+            return None, ("BAD_SEED", "seed_traj contains a non-finite value")
+
+        lo, hi = (np.asarray(v, dtype=float) for v in self.joint_limits()["position"])
+        m = self.joint_limit_margin_rad
+        lo, hi = lo + m, hi - m
+        wraps = (hi - lo) >= 2 * math.pi
+
+        # Unwrap continuously starting from `start` so crossing +/-pi never
+        # introduces a 2*pi jump, then pull inside planning limits.
+        unwrapped = raw.copy()
+        prev = np.asarray(start, dtype=float)
+        for k in range(len(unwrapped)):
+            q = unwrapped[k]
+            turns = np.round((prev - q) / (2 * math.pi))
+            q = np.where(wraps, q + 2 * math.pi * turns, q)
+            q = np.where(wraps & (q > hi), q - 2 * math.pi, q)
+            q = np.where(wraps & (q < lo), q + 2 * math.pi, q)
+            unwrapped[k] = np.clip(q, lo, hi)
+            prev = unwrapped[k]
+
+        to_curobo = [self.joint_names.index(n) for n in self._curobo_joint_names]
+        return np.ascontiguousarray(unwrapped[:, to_curobo]), None
+
+    @contextlib.contextmanager
+    def _seed_trajopt(self, seed_curobo):
+        """For the block, warm-start cuRobo's trajectory optimizer with
+        `seed_curobo` (cuRobo cspace order, `(M, dof)`), keeping cuRobo's own
+        default seeds in the remaining parallel seed slots.
+
+        cuRobo v0.7.8's `plan_single` and `plan_single_js` take no seed
+        trajectory argument; `MotionGen._solve_trajopt_from_solve_state` passes
+        `act_seed=None` on the initial trajopt pass (and `raw_action` on
+        finetune, or `graph_plan` when graph search ran). Shadowing it on the
+        instance lets us inject the resampled seed into slot 0 ONLY when
+        `act_seed is None`, preserving CUDA graph shapes (`num_seeds` unchanged)
+        and leaving finetune / graph seeds untouched. Removed in `finally`.
+        """
+        if seed_curobo is None:
+            yield
+            return
+        mg = self._motion_gen
+        orig = mg._solve_trajopt_from_solve_state
+
+        def solve_trajopt(
+            goal,
+            solve_state,
+            act_seed=None,
+            use_nn_seed=False,
+            return_all_solutions=False,
+            seed_success=None,
+            newton_iters=None,
+            trajopt_instance=None,
+            num_seeds_override=None,
+        ):
+            inst = mg.trajopt_solver if trajopt_instance is None else trajopt_instance
+            finetune_solvers = (
+                getattr(mg, "finetune_trajopt_solver", None),
+                getattr(mg, "finetune_js_trajopt_solver", None),
+            )
+            if inst not in finetune_solvers:
+                resampled = _resample_seed_traj(seed_curobo, inst.action_horizon)
+                seed_t = self._tensor(resampled)
+                if act_seed is None:
+                    n_seeds = (
+                        solve_state.num_trajopt_seeds
+                        if num_seeds_override is None
+                        else num_seeds_override
+                    )
+                    g_state = (
+                        goal.goal_state
+                        if goal.goal_state is not None
+                        else goal.current_state
+                    )
+                    base = inst.get_seeds(
+                        goal.current_state, g_state, num_seeds=n_seeds
+                    ).clone()
+                    base[:, 0, :, :] = seed_t
+                    act_seed = base.transpose(0, 1).contiguous()
+                else:
+                    act_seed = act_seed.clone()
+                    if act_seed.ndim == 4:
+                        act_seed[0, 0, :, :] = seed_t
+                    elif act_seed.ndim == 3:
+                        act_seed[0, :, :] = seed_t
+            return orig(
+                goal,
+                solve_state,
+                act_seed=act_seed,
+                use_nn_seed=use_nn_seed,
+                return_all_solutions=return_all_solutions,
+                seed_success=seed_success,
+                newton_iters=newton_iters,
+                trajopt_instance=trajopt_instance,
+                num_seeds_override=num_seeds_override,
+            )
+
+        mg._solve_trajopt_from_solve_state = solve_trajopt
+        try:
+            yield
+        finally:
+            del mg._solve_trajopt_from_solve_state
+
     def _reset_pose_cost_metric(self):
         from curobo.rollout.cost.pose_cost import PoseCostMetric
 
@@ -756,7 +919,7 @@ class CuRoboPlanner:
             )
         )
 
-    def plan_to_joints(self, q_goal, start, method=None, hold=None):
+    def plan_to_joints(self, q_goal, start, method=None, hold=None, seed_traj=None):
         """Plan a collision-free trajectory to a joint configuration.
 
         method 'auto' (default): try native plan_single_js — exact joint
@@ -805,12 +968,20 @@ class CuRoboPlanner:
         start, err = self._clamp_to_limits(start, "start")
         if err is not None:
             return PlanResult.failure(*err)
+        seed_curobo, err = self._prepare_seed_traj(seed_traj, start)
+        if err is not None:
+            return PlanResult.failure(*err)
         if hold == constraints.HOLD_LEVEL:
-            return self._plan_held_preset(q_goal, start, t0)
+            return (
+                self._plan_held_preset(q_goal, start, t0)
+                if seed_traj is None
+                else self._plan_held_preset(q_goal, start, t0, seed_traj=seed_traj)
+            )
         method = method or self.joint_space_method
+        seed_kw = {} if seed_traj is None else {"seed_traj": seed_traj}
 
         if method == "auto":
-            res = self.plan_to_joints(q_goal, start=start, method="js")
+            res = self.plan_to_joints(q_goal, start=start, method="js", **seed_kw)
             if res.success:
                 return res
             # the error too: it names the boxes the joint goal reaches into,
@@ -820,7 +991,7 @@ class CuRoboPlanner:
                 res.status,
                 res.error,
             )
-            res = self.plan_to_joints(q_goal, start=start, method="fk_pose")
+            res = self.plan_to_joints(q_goal, start=start, method="fk_pose", **seed_kw)
             res.timing = time.monotonic() - t0
             return res
         if method == "js":
@@ -828,9 +999,10 @@ class CuRoboPlanner:
             try:
                 if self.reseed_each_plan:
                     self._motion_gen.reset(reset_seed=True)
-                result = self._motion_gen.plan_single_js(
-                    self._start_state(start), goal, self._plan_config()
-                )
+                with self._seed_trajopt(seed_curobo):
+                    result = self._motion_gen.plan_single_js(
+                        self._start_state(start), goal, self._plan_config()
+                    )
             except Exception as exc:
                 return PlanResult.failure(
                     "EXCEPTION",
@@ -842,7 +1014,12 @@ class CuRoboPlanner:
         if method == "fk_pose":
             pos, wxyz = self.fk(q_goal, quat_order="wxyz")
             res = self.plan_to_pose(
-                pos, wxyz, start=start, quat_order="wxyz", apply_tool_correction=False
+                pos,
+                wxyz,
+                start=start,
+                quat_order="wxyz",
+                apply_tool_correction=False,
+                **seed_kw,
             )
             res.timing = time.monotonic() - t0
             if res.joint_traj is not None:
@@ -854,7 +1031,7 @@ class CuRoboPlanner:
             "joint-space method must be 'auto', 'js', or 'fk_pose', got %r" % method
         )
 
-    def _plan_held_preset(self, preset, start, t0):
+    def _plan_held_preset(self, preset, start, t0, seed_traj=None):
         """plan_to_joints(preset, start, hold=HOLD_LEVEL), both checked."""
         from curobo.types.math import Pose
 
@@ -912,6 +1089,7 @@ class CuRoboPlanner:
                 "max_preset_shape_deg %.1f)" % (arm_deg, self.max_preset_shape_deg),
                 timing=time.monotonic() - t0,
             )
+        held_kw = {} if seed_traj is None else {"seed_traj": seed_traj}
         res = self.plan_to_pose(
             pos,
             xyzw,
@@ -920,6 +1098,7 @@ class CuRoboPlanner:
             constraint=PoseConstraint(hold=constraints.HOLD_LEVEL),
             preferred=goal.tolist(),
             preferred_exact=True,
+            **held_kw,
         )
         res.timing = time.monotonic() - t0
         if not res.success or res.final_joints is None:
