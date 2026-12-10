@@ -73,6 +73,13 @@ class PlanResult:
     # configuration, the largest joint difference, rad (a continuous joint's
     # taken modulo 2*pi).
     preferred_mismatch_rad: Optional[float] = None
+    # plan_to_joints / plan_to_pose with `seed_traj`: largest joint difference
+    # (rad, continuous joints modulo 2*pi) between the returned trajectory and
+    # the seed trajectory matched by normalized joint-space arc length.
+    seed_deviation_rad: Optional[float] = None
+    # True when all-seed trajopt failed and planning succeeded via automatic
+    # fallback to cuRobo's default seeds.
+    seed_fallback: bool = False
     # plan_to_joints HOLD_LEVEL: how far the end is from the preset, arm
     # (joints 1-4) and wrist, in degrees; for the caller's message.
     note: Optional[str] = None

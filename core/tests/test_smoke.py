@@ -739,13 +739,11 @@ def test_held_preset_twice_in_a_row(planner):
 
 def test_the_trajopt_method_seed_traj_shadows_is_still_upstreams():
     """plan_to_joints/plan_to_pose(seed_traj=...) shadows cuRobo's private
-    MotionGen._solve_trajopt_from_solve_state (CuRoboPlanner._seed_trajopt) and
-    calls TrajOptSolver.get_seeds to keep CUDA-graph shapes fixed. Pin both
-    upstream signatures so a cuRobo upgrade cannot silently break seeding."""
+    MotionGen._solve_trajopt_from_solve_state (CuRoboPlanner._seed_trajopt).
+    Pin its upstream signature so a cuRobo upgrade cannot silently break seeding."""
     import inspect
 
     from curobo.wrap.reacher.motion_gen import MotionGen
-    from curobo.wrap.reacher.trajopt import TrajOptSolver
 
     params = list(
         inspect.signature(MotionGen._solve_trajopt_from_solve_state).parameters
@@ -762,8 +760,6 @@ def test_the_trajopt_method_seed_traj_shadows_is_still_upstreams():
         "trajopt_instance",
         "num_seeds_override",
     ]
-    seed_params = list(inspect.signature(TrajOptSolver.get_seeds).parameters)
-    assert seed_params == ["self", "start_state", "goal_state", "num_seeds"]
 
 
 def test_seed_traj_reaches_trajopt_on_joint_and_pose_goals(planner, monkeypatch):
@@ -798,22 +794,73 @@ def test_seed_traj_reaches_trajopt_on_joint_and_pose_goals(planner, monkeypatch)
     res_j = planner.plan_to_joints(goal, start, method="js", seed_traj=seed)
     assert res_j.success, res_j.error
     assert "_solve_trajopt_from_solve_state" not in vars(mg)
+    assert res_j.seed_deviation_rad is not None and not res_j.seed_fallback
     js_calls = [s for kind, s in seen if kind == "js" and s is not None]
     assert js_calls, "seed_traj never reached js_trajopt_solver"
     want_start = planner._to_curobo_order(start)
     want_goal = planner._to_curobo_order(goal)
-    assert np.allclose(js_calls[0][0, 0, 0], want_start, atol=1e-4)
-    assert np.allclose(js_calls[0][0, 0, -1], want_goal, atol=1e-4)
+    assert np.allclose(js_calls[0][:, 0, 0], want_start, atol=1e-4)
+    assert np.allclose(js_calls[0][:, 0, -1], want_goal, atol=1e-4)
 
     seen.clear()
     pos, quat = planner.fk(goal)
     res_p = planner.plan_to_pose(pos, quat, start, seed_traj=seed)
     assert res_p.success, res_p.error
     assert "_solve_trajopt_from_solve_state" not in vars(mg)
+    assert res_p.seed_deviation_rad is not None and not res_p.seed_fallback
     pose_calls = [s for kind, s in seen if kind == "pose" and s is not None]
     assert pose_calls, "seed_traj never reached trajopt_solver"
-    assert np.allclose(pose_calls[0][0, 0, 0], want_start, atol=1e-4)
-    assert np.allclose(pose_calls[0][0, 0, -1], want_goal, atol=1e-4)
+    assert np.allclose(pose_calls[0][:, 0, 0], want_start, atol=1e-4)
+    assert np.allclose(pose_calls[0][:, 0, -1], want_goal, atol=1e-4)
+
+
+def test_seed_traj_preserves_homotopy_around_obstacle(planner):
+    """Place a real obstacle at the straight midpoint between start and goal,
+    seed cuRobo around side A (shoulder up) and side B (shoulder down), and
+    verify each plan stays on its seeded side while cross-checking one plan
+    against the opposite seed is refused as a homotopy violation."""
+    start = list(planner.retract_pose)
+    start[0] -= 0.35
+    goal = list(planner.retract_pose)
+    goal[0] += 0.35
+    mid = list(planner.retract_pose)
+    mid_pos, _ = planner.fk(mid)
+
+    mid_a = list(mid)
+    mid_a[1] -= 0.45
+    mid_b = list(mid)
+    mid_b[1] += 0.45
+    seed_a = [start, mid_a, goal]
+    seed_b = [start, mid_b, goal]
+
+    try:
+        planner.update_world(
+            [{"name": "post", "position": mid_pos, "dims": [0.10, 0.10, 0.10]}]
+        )
+        assert planner.check_state_valid(start)[0]
+        assert planner.check_state_valid(goal)[0]
+        assert not planner.check_state_valid(mid)[0]
+        assert planner.check_state_valid(mid_a)[0]
+        assert planner.check_state_valid(mid_b)[0]
+
+        res_a = planner.plan_to_joints(goal, start, method="js", seed_traj=seed_a)
+        res_b = planner.plan_to_joints(goal, start, method="js", seed_traj=seed_b)
+        assert res_a.success, res_a.error
+        assert res_b.success, res_b.error
+
+        # Each trajectory stayed on its seeded side of the obstacle (joint 2 sign).
+        j2_a = res_a.joint_traj.positions[:, 1]
+        j2_b = res_b.joint_traj.positions[:, 1]
+        assert j2_a.min() < mid[1] - 0.15
+        assert j2_b.max() > mid[1] + 0.15
+
+        # Cross-checking plan A against seed B must detect the obstacle between them.
+        bad = planner._verify_seed_homotopy(
+            res_a.joint_traj.positions, np.asarray(seed_b)
+        )
+        assert bad is not None and "homotopy class" in bad
+    finally:
+        planner.update_world("example:world_sim_kitchen.yaml")
 
 
 # ------------------------------------------------------------ obstacle layers

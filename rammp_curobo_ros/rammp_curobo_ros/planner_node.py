@@ -708,6 +708,13 @@ class RammpCuroboNode(Node):
                 result.message += ", ending %.1f deg from preferred_joints" % (
                     math.degrees(res.preferred_mismatch_rad)
                 )
+            if getattr(res, "seed_deviation_rad", None) is not None:
+                result.message += ", max %.1f deg from seed_traj%s" % (
+                    math.degrees(res.seed_deviation_rad),
+                    " (default-seed fallback)"
+                    if getattr(res, "seed_fallback", False)
+                    else "",
+                )
             if getattr(res, "note", None):
                 result.message += ", " + res.note
             if res.error:

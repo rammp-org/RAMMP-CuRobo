@@ -39,9 +39,12 @@ uint8 hold 0
 # `joint_names` is given it must match the planner's joints in any order, else
 # positions are taken in the planner's joint order). The path is unwrapped
 # continuously from `start_joints`, clamped to planning limits, arc-length
-# resampled to cuRobo's action horizon, and placed into the trajopt seed batch
-# alongside cuRobo's own default seeds so cuRobo still explores if the seed is
-# infeasible. A malformed non-empty seed fails the goal before planning.
+# resampled to cuRobo's action horizon, and placed into ALL trajopt seed slots
+# first (falling back to default seeds if the seeded solve fails). The returned
+# trajectory is verified to be homotopic to `seed_traj` in the collision world
+# (refused as HOMOTOPY_VIOLATED if an obstacle sits between seed and plan), and
+# the result message reports max joint deviation from `seed_traj`. A malformed
+# non-empty seed fails the goal before planning.
 trajectory_msgs/JointTrajectory seed_traj
 ---
 bool success

@@ -72,9 +72,10 @@ class _Planner:
     joint_names = JOINTS
     world_boxes = []
 
-    def __init__(self):
+    def __init__(self, seed_fallback=False):
         self.pose_calls = []
         self.joint_calls = []
+        self.seed_fallback = seed_fallback
 
     def plan_to_pose(
         self,
@@ -89,14 +90,26 @@ class _Planner:
         self.pose_calls.append(seed_traj)
         traj = Trajectory(JOINTS, np.zeros((3, 7)), None, None, 0.02)
         return PlanResult(
-            success=True, joint_traj=traj, timing=0.1, error=None, status="OK"
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            status="OK",
+            seed_deviation_rad=math.radians(3.2) if seed_traj is not None else None,
+            seed_fallback=self.seed_fallback if seed_traj is not None else False,
         )
 
     def plan_to_joints(self, target, start, hold=None, seed_traj=None):
         self.joint_calls.append(seed_traj)
         traj = Trajectory(JOINTS, np.zeros((3, 7)), None, None, 0.02)
         return PlanResult(
-            success=True, joint_traj=traj, timing=0.1, error=None, status="OK"
+            success=True,
+            joint_traj=traj,
+            timing=0.1,
+            error=None,
+            status="OK",
+            seed_deviation_rad=math.radians(1.5) if seed_traj is not None else None,
+            seed_fallback=self.seed_fallback if seed_traj is not None else False,
         )
 
 
@@ -137,17 +150,21 @@ def test_seed_traj_reaches_plan_to_joints_and_log(tmp_path):
     h = _handle(req)
     res = RammpCuroboNode._plan_to_joints_cb(node, h)
     assert h.outcome == "succeeded" and res.success
+    assert "max 1.5 deg from seed_traj" in res.message
+    assert "fallback" not in res.message
     assert node.planner.joint_calls == [[pytest.approx(HOME), pytest.approx(GOAL)]]
     assert _logged_goal(tmp_path)["seed_traj_points"] == 2
 
 
 def test_seed_traj_reaches_plan_to_pose_and_log(tmp_path):
     node = _node(tmp_path)
+    node.planner.seed_fallback = True
     req = PlanToPose.Goal(start_joints=HOME, seed_traj=_seed_msg([HOME, GOAL]))
     req.target.orientation.w = 1.0
     h = _handle(req)
     res = RammpCuroboNode._plan_to_pose_cb(node, h)
     assert h.outcome == "succeeded" and res.success
+    assert "max 3.2 deg from seed_traj (default-seed fallback)" in res.message
     assert node.planner.pose_calls == [[pytest.approx(HOME), pytest.approx(GOAL)]]
     assert _logged_goal(tmp_path)["seed_traj_points"] == 2
 

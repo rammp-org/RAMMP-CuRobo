@@ -1368,8 +1368,8 @@ def test_prepare_seed_traj_unwraps_continuously_clamps_and_reorders(cpu_planner)
     wp0[2] = -3.10
     wp1 = list(start)
     wp1[2] = -3.00
-    seed, err = p._prepare_seed_traj([wp0, wp1], start)
-    assert err is None and seed.shape == (2, 7)
+    seed_ctrl, seed, err = p._prepare_seed_traj([wp0, wp1], start)
+    assert err is None and seed.shape == (2, 7) and seed_ctrl.shape == (2, 7)
     assert seed[0, 2] == pytest.approx(-3.10 + 2 * math.pi, abs=1e-6)
     assert seed[1, 2] == pytest.approx(-3.00 + 2 * math.pi, abs=1e-6)
 
@@ -1384,7 +1384,7 @@ def test_prepare_seed_traj_unwraps_continuously_clamps_and_reorders(cpu_planner)
         accelerations=None,
         dt=0.02,
     )
-    seed_t, err_t = p._prepare_seed_traj(traj, start)
+    _, seed_t, err_t = p._prepare_seed_traj(traj, start)
     assert err_t is None and np.allclose(seed_t[0], start, atol=1e-6)
 
 
@@ -1400,8 +1400,8 @@ def test_prepare_seed_traj_unwraps_continuously_clamps_and_reorders(cpu_planner)
 def test_prepare_seed_traj_rejects_bad_inputs(cpu_planner, bad, substr):
     p = cpu_planner
     p._curobo_joint_names = list(p.joint_names)
-    seed, err = p._prepare_seed_traj(bad, p.retract_pose)
-    assert seed is None and err[0] == "BAD_SEED" and substr in err[1]
+    ctrl, seed, err = p._prepare_seed_traj(bad, p.retract_pose)
+    assert ctrl is None and seed is None and err[0] == "BAD_SEED" and substr in err[1]
 
 
 def test_plan_to_joints_and_pose_refuse_bad_seed_before_curobo(cpu_planner):
@@ -1415,7 +1415,22 @@ def test_plan_to_joints_and_pose_refuse_bad_seed_before_curobo(cpu_planner):
     assert not r_p.success and r_p.status == "BAD_SEED"
 
 
-def test_seed_trajopt_injects_slot_0_preserves_finetune_and_cleans_up(cpu_planner):
+def test_seed_deviation_arc_length_and_continuous_wrap(cpu_planner):
+    p = cpu_planner
+    seed = np.zeros((3, 7))
+    seed[1, 0] = 0.5
+    seed[2, 0] = 1.0
+    # Identical path with a 2*pi wrap on continuous joint 3 (index 2): 0 deviation
+    pos = np.zeros((5, 7))
+    pos[:, 0] = np.linspace(0.0, 1.0, 5)
+    pos[:, 2] = 2 * math.pi
+    assert p._seed_deviation(pos, seed) == pytest.approx(0.0, abs=1e-6)
+    # 0.25 rad bump on joint 1 at midpoint
+    pos[2, 1] = 0.25
+    assert p._seed_deviation(pos, seed) == pytest.approx(0.25, abs=1e-6)
+
+
+def test_seed_trajopt_fills_all_slots_preserves_finetune_and_cleans_up(cpu_planner):
     p = cpu_planner
     seen = []
 
@@ -1423,19 +1438,19 @@ def test_seed_trajopt_injects_slot_0_preserves_finetune_and_cleans_up(cpu_planne
         def clone(self):
             return self.copy().view(_FakeTensor)
 
-        def transpose(self, d0, d1):
-            return np.swapaxes(self, d0, d1).view(_FakeTensor)
+        def view(self, *shape):
+            if len(shape) == 1 and isinstance(shape[0], type):
+                return super().view(shape[0])
+            return self.reshape(*shape).view(_FakeTensor)
+
+        def repeat(self, *reps):
+            return np.tile(np.asarray(self), reps).view(_FakeTensor)
 
         def contiguous(self):
             return np.ascontiguousarray(self).view(_FakeTensor)
 
     class _FakeInst:
         action_horizon = 6
-
-        def get_seeds(self, cur, goal, num_seeds=4):
-            return np.full((1, num_seeds, self.action_horizon, 7), 9.0).view(
-                _FakeTensor
-            )
 
     class _FakeMG:
         trajopt_solver = _FakeInst()
@@ -1456,9 +1471,9 @@ def test_seed_trajopt_injects_slot_0_preserves_finetune_and_cleans_up(cpu_planne
     ss = types.SimpleNamespace(num_trajopt_seeds=4)
 
     with p._seed_trajopt(seed):
-        # Initial JS pass (act_seed=None): injects seed in slot 0, keeps default in 1..3
+        # Initial JS pass (act_seed=None): fills ALL 4 slots with seed
         p._motion_gen._solve_trajopt_from_solve_state(goal, ss, act_seed=None)
-        # Initial pose pass (4D act_seed pre-built from IK): overwrites slot 0, keeps 1..3
+        # Initial pose pass (4D act_seed pre-built from IK): fills ALL 4 slots with seed
         pre = np.full((4, 1, 6, 7), 7.0).view(_FakeTensor)
         p._motion_gen._solve_trajopt_from_solve_state(goal, ss, act_seed=pre)
         # Finetune pass (finetune_trajopt_solver): passed through untouched
@@ -1470,14 +1485,146 @@ def test_seed_trajopt_injects_slot_0_preserves_finetune_and_cleans_up(cpu_planne
         )
     assert "_solve_trajopt_from_solve_state" not in vars(p._motion_gen)
     assert seen[0].shape == (4, 1, 6, 7)
-    assert np.allclose(seen[0][0, 0, 0], 0.0) and np.allclose(seen[0][0, 0, -1], 1.0)
-    assert np.allclose(seen[0][1:, 0], 9.0)
+    assert np.allclose(seen[0][:, 0, 0], 0.0) and np.allclose(seen[0][:, 0, -1], 1.0)
     assert seen[1].shape == (4, 1, 6, 7)
-    assert np.allclose(seen[1][0, 0, 0], 0.0) and np.allclose(seen[1][0, 0, -1], 1.0)
-    assert np.allclose(seen[1][1:, 0], 7.0)
+    assert np.allclose(seen[1][:, 0, 0], 0.0) and np.allclose(seen[1][:, 0, -1], 1.0)
     assert seen[2] == "finetune_seed"
 
     # Exception inside block still removes the shadow
     with pytest.raises(RuntimeError), p._seed_trajopt(seed):
         raise RuntimeError("boom")
     assert "_solve_trajopt_from_solve_state" not in vars(p._motion_gen)
+
+
+def test_seeded_js_falls_back_to_default_seeds_on_trajopt_fail(
+    cpu_planner, monkeypatch
+):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    start = list(p.retract_pose)
+    goal = list(start)
+    goal[0] += 0.3
+    calls = []
+
+    def fake_plan_js(start_state, goal_state, plan_cfg):
+        shadowed = "_solve_trajopt_from_solve_state" in vars(p._motion_gen)
+        calls.append(shadowed)
+        if shadowed:
+            return types.SimpleNamespace(success=_T(False), status="TRAJOPT_FAIL")
+        q = np.linspace(start, goal, 4)
+        ordered = types.SimpleNamespace(
+            position=_T(q), velocity=None, acceleration=None
+        )
+        plan = types.SimpleNamespace(get_ordered_joint_state=lambda names: ordered)
+        return types.SimpleNamespace(
+            success=_T(True),
+            status="OK",
+            interpolation_dt=0.02,
+            get_interpolated_plan=lambda: plan,
+        )
+
+    class _MG:
+        def _solve_trajopt_from_solve_state(self, *a, **kw):
+            return None
+
+    mg = _MG()
+    mg.plan_single_js = fake_plan_js
+    p._motion_gen = mg
+    monkeypatch.setattr(p, "_curobo_state", lambda q: q)
+    monkeypatch.setattr(p, "_start_state", lambda q: q)
+    monkeypatch.setattr(p, "_plan_config", lambda: None)
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.ones(len(qs), dtype=bool))
+
+    mid = list(start)
+    mid[1] += 0.2
+    res = p.plan_to_joints(goal, start, method="js", seed_traj=[start, mid, goal])
+    assert res.success, res.error
+    assert calls == [True, False]  # first seeded, then unseeded fallback
+    assert res.seed_fallback is True
+    assert res.seed_deviation_rad == pytest.approx(0.2, abs=0.02)
+
+
+def test_verify_seed_homotopy_allows_same_side_and_refuses_obstacle_crossing(
+    cpu_planner, monkeypatch
+):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    seed = np.zeros((5, 7))
+    seed[:, 0] = np.linspace(0.0, 1.0, 5)
+    seed[2, 1] = -0.3
+    plan = np.zeros((5, 7))
+    plan[:, 0] = np.linspace(0.0, 1.0, 5)
+    plan[2, 1] = +0.3
+
+    # 1. Free homotopy sheet (same homotopy class) -> passes.
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.ones(len(qs), dtype=bool))
+    assert p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7) is None
+
+    # 2. Grazing seed (infeasible near lam=0) pushed monotonically out on the same side -> passes.
+    def grazing_only(qs):
+        # Infeasible only when joint 1 < -0.15 (at the seed side, not between).
+        return np.asarray(qs)[:, 1] >= -0.15
+
+    monkeypatch.setattr(p, "_feasible", grazing_only)
+    assert p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7) is None
+
+    # 3. Obstacle strictly between seed (j1=-0.3) and plan (j1=+0.3) around j1=0 -> refused.
+    def obstacle_between(qs):
+        qs = np.asarray(qs)
+        hit = (np.abs(qs[:, 0] - 0.5) < 0.2) & (np.abs(qs[:, 1]) < 0.1)
+        return ~hit
+
+    monkeypatch.setattr(p, "_feasible", obstacle_between)
+    why = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
+    assert why is not None and "homotopy class" in why
+
+
+def test_plan_to_joints_refuses_homotopy_violation(cpu_planner, monkeypatch):
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    start = list(p.retract_pose)
+    goal = list(start)
+    goal[0] += 0.4
+    seed_mid = list(start)
+    seed_mid[0] += 0.2
+    seed_mid[1] -= 0.3
+    plan_mid = list(start)
+    plan_mid[0] += 0.2
+    plan_mid[1] += 0.3
+
+    q = np.vstack([start, plan_mid, goal])
+    ordered = types.SimpleNamespace(position=_T(q), velocity=None, acceleration=None)
+    plan = types.SimpleNamespace(get_ordered_joint_state=lambda names: ordered)
+    ok_res = types.SimpleNamespace(
+        success=_T(True),
+        status="OK",
+        interpolation_dt=0.02,
+        get_interpolated_plan=lambda: plan,
+    )
+
+    class _MG:
+        def _solve_trajopt_from_solve_state(self, *a, **kw):
+            return None
+
+        def plan_single_js(self, *a, **kw):
+            return ok_res
+
+    p._motion_gen = _MG()
+    monkeypatch.setattr(p, "_curobo_state", lambda q: q)
+    monkeypatch.setattr(p, "_start_state", lambda q: q)
+    monkeypatch.setattr(p, "_plan_config", lambda: None)
+    # Obstacle centered at start[1] along the middle of the path
+    monkeypatch.setattr(
+        p,
+        "_feasible",
+        lambda qs: ~(
+            (np.abs(np.asarray(qs)[:, 0] - (start[0] + 0.2)) < 0.15)
+            & (np.abs(np.asarray(qs)[:, 1] - start[1]) < 0.1)
+        ),
+    )
+
+    res = p.plan_to_joints(
+        goal, start, method="auto", seed_traj=[start, seed_mid, goal]
+    )
+    assert not res.success and res.status == "HOMOTOPY_VIOLATED"
+    assert "homotopy class" in res.error
