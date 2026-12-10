@@ -87,7 +87,11 @@ SEED_ANCHOR_RAD = 1e-3
 # pose plan that ended on another IK branch of the same pose, say) pinning the
 # seed's end onto the plan's would shear the seed into a path nobody asked for,
 # so the check is SKIPPED and reported instead of refusing a possibly fine plan.
-SEED_HOMOTOPY_END_GAP_RAD = 0.35
+# 60 deg: measured on the Orin, a pose plan seeded over/under a 10 cm obstacle
+# ends 7-25 deg from its seed's end (IK picks the end, the seed only shapes the
+# path), so a tighter limit skips the check on ordinary pose plans; a changed
+# IK branch moves a joint far more than this.
+SEED_HOMOTOPY_END_GAP_RAD = math.radians(60.0)
 # Fraction of the trajopt horizon over which a seeded slot turns from the seed
 # onto that slot's own goal configuration (_seed_trajopt's splice). Shorter
 # keeps more of the seed's shape; longer makes a far-branch slot's turn gentler.

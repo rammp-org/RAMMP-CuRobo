@@ -122,7 +122,7 @@ float64[] preferred_joints
 # world (refused as HOMOTOPY_VIOLATED if the straight-line blend crosses an
 # obstacle or the feasibility check fails), with the seed's ends pinned onto
 # the plan's; the check is SKIPPED, and the message says so, when the plan ends
-# more than 20 deg from the seed (e.g. on another IK branch of the goal pose,
+# more than 60 deg from the seed (e.g. on another IK branch of the goal pose,
 # where the two paths' homotopy classes are not comparable). The result message
 # reports max joint deviation from `seed_traj`. A malformed non-empty seed
 # fails the goal.

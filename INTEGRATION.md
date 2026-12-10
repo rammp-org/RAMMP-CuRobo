@@ -141,7 +141,7 @@ conservative straight-line homotopy sheet in the collision world; if the
 straight-line blend hits an obstacle (or the feasibility check itself fails),
 the plan is refused with `HOMOTOPY_VIOLATED`. The check pins the seed's ends
 onto the plan's first, and is skipped altogether when the plan ends more than
-20 deg from the seed (a pose goal ending on a different IK branch, say): the two
+60 deg from the seed (a pose goal ending on a different IK branch, say): the two
 paths' homotopy classes are then not comparable, and a good plan is not worth
 refusing over it. On success, `message` appends `max X.X deg from seed_traj`
 (plus `(default-seed fallback)` if the fallback ran, and

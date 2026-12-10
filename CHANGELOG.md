@@ -27,7 +27,7 @@ that heading to the new version and bumps the five places the number lives.
   `preferred_joints` and `hold` still choose the end branch. The seed is
   anchored to the start state, the homotopy check pins the seed's ends onto the
   plan's, and the check is skipped (`seed_homotopy_skipped`, reported in the
-  result message) when the plan ends more than 20 deg from the seed, where the
+  result message) when the plan ends more than 60 deg from the seed, where the
   two paths' classes are not comparable.
 
 ## [2.1.0] — 2026-12-05
