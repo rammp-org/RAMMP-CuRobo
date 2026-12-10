@@ -80,6 +80,11 @@ class PlanResult:
     # True when all-seed trajopt failed and planning succeeded via automatic
     # fallback to cuRobo's default seeds.
     seed_fallback: bool = False
+    # Why the straight-line homotopy check against `seed_traj` was not run
+    # (the plan's end is too far from the seed's to compare the two paths'
+    # homotopy classes, e.g. a pose plan that ended on another IK branch).
+    # None = the check ran.
+    seed_homotopy_skipped: Optional[str] = None
     # plan_to_joints HOLD_LEVEL: how far the end is from the preset, arm
     # (joints 1-4) and wrist, in degrees; for the caller's message.
     note: Optional[str] = None

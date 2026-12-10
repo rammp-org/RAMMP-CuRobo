@@ -128,14 +128,24 @@ an optional trailing `seed_traj` (`trajectory_msgs/JointTrajectory`, positions
 only, rad; empty = cuRobo's default seeds) to warm-start every parallel trajopt
 seed slot along a nominal path. A non-empty `seed_traj` needs at least two
 finite configurations matching the planner's joints (reordered if `joint_names`
-is given); malformed input fails before planning with `BAD_SEED`. If the seeded
-solve fails, the planner falls back once to cuRobo's default seeds. Any
-successful seeded plan is checked against `seed_traj` with a conservative
-straight-line homotopy sheet in the collision world; if the straight-line blend
-hits an obstacle (or the feasibility check itself fails), the plan is refused
-with `HOMOTOPY_VIOLATED`. On success, `message` appends
-`max X.X deg from seed_traj` (plus `(default-seed fallback)` if the fallback
-ran).
+is given); malformed input fails before planning with `BAD_SEED`. A seed that
+does not begin at `start_joints` gets `start_joints` prepended — the plan starts
+where the arm is whatever the seed says. If the seeded solve fails, the planner
+falls back once to cuRobo's default seeds.
+
+A seed sets the SHAPE of the path, not the configuration it ends in: each
+trajopt seed slot keeps its own goal IK solution as its last state, so
+`preferred_joints` (and a `hold`, which plans the same way) still choose the end
+branch. Any successful seeded plan is checked against `seed_traj` with a
+conservative straight-line homotopy sheet in the collision world; if the
+straight-line blend hits an obstacle (or the feasibility check itself fails),
+the plan is refused with `HOMOTOPY_VIOLATED`. The check pins the seed's ends
+onto the plan's first, and is skipped altogether when the plan ends more than
+20 deg from the seed (a pose goal ending on a different IK branch, say): the two
+paths' homotopy classes are then not comparable, and a good plan is not worth
+refusing over it. On success, `message` appends `max X.X deg from seed_traj`
+(plus `(default-seed fallback)` if the fallback ran, and
+`(homotopy check skipped: ends too far apart)` if it was).
 
 `PlanToPose.action` has the full contract. `/rammp_curobo/set_world` swaps the
 collision world's scene. Publishing `std_msgs/Empty` on `/reset` puts it back

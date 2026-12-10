@@ -72,10 +72,11 @@ class _Planner:
     joint_names = JOINTS
     world_boxes = []
 
-    def __init__(self, seed_fallback=False):
+    def __init__(self, seed_fallback=False, seed_homotopy_skipped=None):
         self.pose_calls = []
         self.joint_calls = []
         self.seed_fallback = seed_fallback
+        self.seed_homotopy_skipped = seed_homotopy_skipped
 
     def plan_to_pose(
         self,
@@ -97,6 +98,9 @@ class _Planner:
             status="OK",
             seed_deviation_rad=math.radians(3.2) if seed_traj is not None else None,
             seed_fallback=self.seed_fallback if seed_traj is not None else False,
+            seed_homotopy_skipped=self.seed_homotopy_skipped
+            if seed_traj is not None
+            else None,
         )
 
     def plan_to_joints(self, target, start, hold=None, seed_traj=None):
@@ -110,6 +114,9 @@ class _Planner:
             status="OK",
             seed_deviation_rad=math.radians(1.5) if seed_traj is not None else None,
             seed_fallback=self.seed_fallback if seed_traj is not None else False,
+            seed_homotopy_skipped=self.seed_homotopy_skipped
+            if seed_traj is not None
+            else None,
         )
 
 
@@ -167,6 +174,22 @@ def test_seed_traj_reaches_plan_to_pose_and_log(tmp_path):
     assert "max 3.2 deg from seed_traj (default-seed fallback)" in res.message
     assert node.planner.pose_calls == [[pytest.approx(HOME), pytest.approx(GOAL)]]
     assert _logged_goal(tmp_path)["seed_traj_points"] == 2
+
+
+def test_a_skipped_homotopy_check_is_in_the_message(tmp_path):
+    """A plan whose end was too far from the seed to compare says so instead
+    of claiming the seed's homotopy class was verified."""
+    node = _node(tmp_path)
+    node.planner.seed_homotopy_skipped = (
+        "homotopy check skipped: the plan ends 149.0 deg from seed_traj"
+    )
+    req = PlanToPose.Goal(start_joints=HOME, seed_traj=_seed_msg([HOME, GOAL]))
+    req.target.orientation.w = 1.0
+    h = _handle(req)
+    res = RammpCuroboNode._plan_to_pose_cb(node, h)
+    assert h.outcome == "succeeded" and res.success
+    assert "max 3.2 deg from seed_traj" in res.message
+    assert "homotopy check skipped" in res.message
 
 
 def test_bad_seed_traj_aborts_before_planning(tmp_path):

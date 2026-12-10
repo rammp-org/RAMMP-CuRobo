@@ -715,6 +715,8 @@ class RammpCuroboNode(Node):
                     if getattr(res, "seed_fallback", False)
                     else "",
                 )
+                if getattr(res, "seed_homotopy_skipped", None):
+                    result.message += " (homotopy check skipped: ends too far apart)"
             if getattr(res, "note", None):
                 result.message += ", " + res.note
             if res.error:

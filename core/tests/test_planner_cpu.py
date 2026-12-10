@@ -1369,9 +1369,11 @@ def test_prepare_seed_traj_unwraps_continuously_clamps_and_reorders(cpu_planner)
     wp1 = list(start)
     wp1[2] = -3.00
     seed_ctrl, seed, err = p._prepare_seed_traj([wp0, wp1], start)
-    assert err is None and seed.shape == (2, 7) and seed_ctrl.shape == (2, 7)
-    assert seed[0, 2] == pytest.approx(-3.10 + 2 * math.pi, abs=1e-6)
-    assert seed[1, 2] == pytest.approx(-3.00 + 2 * math.pi, abs=1e-6)
+    # `start` is prepended (wp0 is 0.08 rad from it after unwrapping)
+    assert err is None and seed.shape == (3, 7) and seed_ctrl.shape == (3, 7)
+    assert seed[0, 2] == pytest.approx(start[2], abs=1e-6)
+    assert seed[1, 2] == pytest.approx(-3.10 + 2 * math.pi, abs=1e-6)
+    assert seed[2, 2] == pytest.approx(-3.00 + 2 * math.pi, abs=1e-6)
 
     # Crossing past a continuous joint's planning limit clips without a 2*pi jump
     near_hi = list(start)
@@ -1395,6 +1397,28 @@ def test_prepare_seed_traj_unwraps_continuously_clamps_and_reorders(cpu_planner)
     )
     _, seed_t, err_t = p._prepare_seed_traj(traj, start)
     assert err_t is None and np.allclose(seed_t[0], start, atol=1e-6)
+
+
+def test_prepare_seed_traj_anchors_the_seed_to_the_start(cpu_planner):
+    """A seed that does not begin where the arm is gets `start` prepended:
+    the plan begins at the start state whatever the seed says."""
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+    start = list(p.retract_pose)
+    away = list(start)
+    away[0] += 0.4
+    end = list(start)
+    end[0] += 0.8
+
+    seed_ctrl, _, err = p._prepare_seed_traj([away, end], start)
+    assert err is None and seed_ctrl.shape == (3, 7)
+    assert np.allclose(seed_ctrl[0], start, atol=1e-9)
+    assert np.allclose(seed_ctrl[1], away, atol=1e-9)
+
+    # A seed already at the start is left alone (no duplicate first point).
+    at_start, _, err_s = p._prepare_seed_traj([start, end], start)
+    assert err_s is None and at_start.shape == (2, 7)
+    assert np.allclose(at_start[0], start, atol=1e-9)
 
 
 @pytest.mark.parametrize(
@@ -1439,7 +1463,24 @@ def test_seed_deviation_arc_length_and_continuous_wrap(cpu_planner):
     assert p._seed_deviation(pos, seed) == pytest.approx(0.25, abs=1e-6)
 
 
-def test_seed_trajopt_fills_all_slots_preserves_finetune_and_cleans_up(cpu_planner):
+def test_splice_ramp_is_zero_until_the_tail_and_one_at_the_end():
+    from rammp_curobo.planner import SEED_SPLICE_TAIL, _splice_ramp
+
+    ramp = _splice_ramp(21).reshape(-1)
+    assert ramp[0] == 0.0 and ramp[-1] == 1.0
+    assert np.all(np.diff(ramp) >= 0.0)
+    # zero over the first 1 - SEED_SPLICE_TAIL of the horizon: the seed's shape
+    # there is untouched, only the turn onto the slot's own goal is spliced.
+    n_tail = int(round(SEED_SPLICE_TAIL * 20))
+    assert np.all(ramp[: 21 - 1 - n_tail] == 0.0)
+    assert np.all(ramp[21 - n_tail :] > 0.0)
+    # a horizon too short to carve a tail out of still ends at its own goal
+    assert _splice_ramp(2).reshape(-1).tolist() == [0.0, 1.0]
+
+
+def test_seed_trajopt_fills_all_slots_keeps_ik_goals_and_cleans_up(cpu_planner):
+    from rammp_curobo.planner import _splice_ramp
+
     p = cpu_planner
     seen = []
 
@@ -1482,8 +1523,12 @@ def test_seed_trajopt_fills_all_slots_preserves_finetune_and_cleans_up(cpu_plann
     with p._seed_trajopt(seed):
         # Initial JS pass (act_seed=None): fills ALL 4 slots with seed
         p._motion_gen._solve_trajopt_from_solve_state(goal, ss, act_seed=None)
-        # Initial pose pass (4D act_seed pre-built from IK): fills ALL 4 slots with seed
-        pre = np.full((4, 1, 6, 7), 7.0).view(_FakeTensor)
+        # Initial pose pass (4D act_seed pre-built from IK): the seed goes into
+        # ALL 4 slots, spliced so each slot still ENDS at its own IK goal
+        pre = np.zeros((4, 1, 6, 7))
+        for s in range(4):
+            pre[s, 0, -1, :] = 7.0 + s  # this slot's goal IK solution
+        pre = pre.view(_FakeTensor)
         p._motion_gen._solve_trajopt_from_solve_state(goal, ss, act_seed=pre)
         # Finetune pass (finetune_trajopt_solver): passed through untouched
         p._motion_gen._solve_trajopt_from_solve_state(
@@ -1496,7 +1541,19 @@ def test_seed_trajopt_fills_all_slots_preserves_finetune_and_cleans_up(cpu_plann
     assert seen[0].shape == (4, 1, 6, 7)
     assert np.allclose(seen[0][:, 0, 0], 0.0) and np.allclose(seen[0][:, 0, -1], 1.0)
     assert seen[1].shape == (4, 1, 6, 7)
-    assert np.allclose(seen[1][:, 0, 0], 0.0) and np.allclose(seen[1][:, 0, -1], 1.0)
+    # Every slot starts at the seed's start and ends at ITS OWN IK goal, with
+    # the end gap spread along the slot: the seed shapes the path, the IK goal
+    # decides the end branch (so preferred_joints / HOLD_LEVEL still steer it).
+    seed_h = np.array([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])  # seed resampled to H=6
+    ramp = _splice_ramp(6).reshape(-1)
+    for s in range(4):
+        goal_q = 7.0 + s
+        want = seed_h + ramp * (goal_q - 1.0)
+        assert np.allclose(seen[1][s, 0, :, 0], want)
+        assert np.allclose(seen[1][s, 0, -1], goal_q)
+    assert np.allclose(seen[1][:, 0, 0], 0.0)
+    # the turn onto each slot's own goal is confined to the horizon's tail
+    assert np.allclose(seen[1][:, 0, 2, 0], seed_h[2])
     assert seen[2] == "finetune_seed"
 
     # Exception inside block still removes the shadow
@@ -1574,7 +1631,7 @@ def test_verify_seed_homotopy_allows_same_side_and_refuses_obstacle_crossing(
 
     # 1. Free homotopy sheet (same homotopy class) -> passes.
     monkeypatch.setattr(p, "_feasible", lambda qs: np.ones(len(qs), dtype=bool))
-    assert p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7) is None
+    assert p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7) == (None, None)
 
     # 2. Grazing seed (infeasible near lam=0) pushed monotonically out on the same side -> passes.
     def grazing_only(qs):
@@ -1582,7 +1639,7 @@ def test_verify_seed_homotopy_allows_same_side_and_refuses_obstacle_crossing(
         return np.asarray(qs)[:, 1] >= -0.15
 
     monkeypatch.setattr(p, "_feasible", grazing_only)
-    assert p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7) is None
+    assert p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7) == (None, None)
 
     # 3. Obstacle strictly between seed (j1=-0.3) and plan (j1=+0.3) around j1=0 -> refused.
     def obstacle_between(qs):
@@ -1591,13 +1648,79 @@ def test_verify_seed_homotopy_allows_same_side_and_refuses_obstacle_crossing(
         return ~hit
 
     monkeypatch.setattr(p, "_feasible", obstacle_between)
-    why = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
+    why, skipped = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
+    assert skipped is None
     assert why is not None and "conservative" in why and "straight-line" in why
 
     # 4. All-False row (e.g. check_constraints raised) -> fails closed, never open.
     monkeypatch.setattr(p, "_feasible", lambda qs: np.zeros(len(qs), dtype=bool))
-    why_fail_closed = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
+    why_fail_closed, skipped = p._verify_seed_homotopy(plan, seed, n_arc=5, n_blend=7)
+    assert skipped is None
     assert why_fail_closed is not None and "feasibility check" in why_fail_closed
+
+
+def test_verify_seed_homotopy_pins_the_path_ends(cpu_planner, monkeypatch):
+    """An end the plan does not share with the seed cannot raise a false
+    alarm: a near end is pinned onto the plan's, a far one skips the check."""
+    p = cpu_planner
+    p._curobo_joint_names = list(p.joint_names)
+
+    def wall(lo_j0, hi_j0):
+        # Obstacle around j1 = 0 over a stretch of the path.
+        return lambda qs: ~(
+            (np.asarray(qs)[:, 0] >= lo_j0)
+            & (np.asarray(qs)[:, 0] <= hi_j0)
+            & (np.abs(np.asarray(qs)[:, 1]) < 0.05)
+        )
+
+    # Same shape, but the plan ENDS 0.3 rad off the seed's end on the far side
+    # of an obstacle (two configurations of one goal pose). Blending the two
+    # unrelated ends crosses the obstacle; pinning the seed's end onto the
+    # plan's leaves nothing to cross, so the plan is not refused.
+    seed_end = np.zeros((5, 7))
+    seed_end[:, 0] = np.linspace(0.0, 1.0, 5)
+    seed_end[:, 1] = np.linspace(0.0, -0.15, 5)
+    plan_end = np.zeros((5, 7))
+    plan_end[:, 0] = np.linspace(0.0, 1.0, 5)
+    plan_end[:, 1] = np.linspace(0.0, +0.15, 5)
+    monkeypatch.setattr(p, "_feasible", wall(0.5, 1.0))
+    assert p._verify_seed_homotopy(plan_end, seed_end, n_arc=5, n_blend=7) == (
+        None,
+        None,
+    )
+
+    # The same at the START end (a seed that does not begin where the arm is).
+    seed_start = np.zeros((5, 7))
+    seed_start[:, 0] = np.linspace(0.0, 1.0, 5)
+    seed_start[:, 1] = np.linspace(-0.15, 0.0, 5)
+    plan_start = np.zeros((5, 7))
+    plan_start[:, 0] = np.linspace(0.0, 1.0, 5)
+    plan_start[:, 1] = np.linspace(+0.15, 0.0, 5)
+    monkeypatch.setattr(p, "_feasible", wall(0.0, 0.5))
+    assert p._verify_seed_homotopy(plan_start, seed_start, n_arc=5, n_blend=7) == (
+        None,
+        None,
+    )
+
+    # A plan that ended on a far-away IK branch: pinning would shear the seed
+    # into a path nobody sent, so the check is SKIPPED, not failed.
+    branch = plan_end.copy()
+    branch[-1, 3] = 2.6  # wrist flip at the goal pose
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.zeros(len(qs), dtype=bool))
+    why, skipped = p._verify_seed_homotopy(branch, seed_end, n_arc=5, n_blend=7)
+    assert why is None
+    assert skipped is not None and "homotopy check skipped" in skipped
+    assert "149" in skipped  # 2.6 rad in degrees
+
+    # The gap it skips at is a parameter, so a caller can tighten it.
+    monkeypatch.setattr(p, "_feasible", lambda qs: np.ones(len(qs), dtype=bool))
+    tight = p._verify_seed_homotopy(
+        plan_end, seed_end, n_arc=5, n_blend=7, max_end_gap_rad=0.1
+    )
+    assert tight[0] is None and tight[1] is not None
+    assert p._verify_seed_homotopy(
+        plan_end, seed_end, n_arc=5, n_blend=7, max_end_gap_rad=0.5
+    ) == (None, None)
 
 
 def test_plan_to_joints_refuses_homotopy_violation(cpu_planner, monkeypatch):

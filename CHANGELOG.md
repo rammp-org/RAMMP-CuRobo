@@ -22,7 +22,13 @@ that heading to the new version and bumps the five places the number lives.
   `HOMOTOPY_VIOLATED` if the straight-line blend crosses an obstacle or the
   feasibility check fails), and report `seed_deviation_rad` / `seed_fallback`
   on `PlanResult` and in the ROS result message. Empty defaults to today's
-  behaviour.
+  behaviour. A seed sets the shape of the path, not the configuration it ends
+  in: every seed slot keeps its own goal IK solution as its last state, so
+  `preferred_joints` and `hold` still choose the end branch. The seed is
+  anchored to the start state, the homotopy check pins the seed's ends onto the
+  plan's, and the check is skipped (`seed_homotopy_skipped`, reported in the
+  result message) when the plan ends more than 20 deg from the seed, where the
+  two paths' classes are not comparable.
 
 ## [2.1.0] — 2026-12-05
 
